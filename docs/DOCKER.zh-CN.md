@@ -1,5 +1,7 @@
 # Docker 部署指南(GUI-Less Bing Search)
 
+> 完整部署教程(含 systemd、反向代理与公网安全建议)见 [DEPLOYMENT.zh-CN.md](DEPLOYMENT.zh-CN.md);v0.2.0 起内置的 Firecrawl API 协议兼容层见 [FIRECRAWL.zh-CN.md](FIRECRAWL.zh-CN.md)。
+
 本项目已容器化。GitHub CI(`.github/workflows/docker.yml`)在每次代码变更时自动构建 **amd64** 镜像并推送到 GitHub 容器仓库,开箱即用(PySide6 6.9+ 上游不再发布 aarch64 wheel,故暂不提供 arm64 镜像)。
 
 | 项 | 值 |

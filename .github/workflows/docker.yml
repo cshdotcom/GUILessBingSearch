@@ -47,6 +47,72 @@ jobs:
       - name: Health endpoint content
         run: curl -sf http://127.0.0.1:8765/health
 
+      - name: Firecrawl-compatible endpoints smoke test
+        run: |
+          set +e
+          echo '--- v1/scrape deterministic validation error (no network needed) ---'
+          CODE=$(curl -s -o /tmp/fc_bad.json -w '%{http_code}' -X POST http://127.0.0.1:8765/v1/scrape \
+            -H 'Content-Type: application/json' -d '{}')
+          echo "HTTP $CODE / $(cat /tmp/fc_bad.json)"
+          if [ "$CODE" = "400" ] && grep -q '"success": false' /tmp/fc_bad.json; then
+            echo 'v1/scrape 400 + Firecrawl error shape: OK'
+          else
+            echo 'v1/scrape error shape mismatch (BLOCKING)'; exit 1
+          fi
+
+          echo '--- v2/scrape deterministic validation error ---'
+          CODE=$(curl -s -o /tmp/fc_bad2.json -w '%{http_code}' -X POST http://127.0.0.1:8765/v2/scrape \
+            -H 'Content-Type: application/json' -d '{"url": "not-a-url"}')
+          echo "HTTP $CODE / $(cat /tmp/fc_bad2.json)"
+          if [ "$CODE" = "400" ] && grep -q 'Invalid URL' /tmp/fc_bad2.json; then
+            echo 'v2/scrape 400 Invalid URL: OK'
+          else
+            echo 'v2/scrape error shape mismatch (BLOCKING)'; exit 1
+          fi
+
+          echo '--- v1/scrape live (network dependent, NON-BLOCKING) ---'
+          RES=$(curl -s -m 90 -X POST http://127.0.0.1:8765/v1/scrape \
+            -H 'Content-Type: application/json' \
+            -d '{"url":"https://example.com","formats":["markdown","links"]}')
+          echo "$RES" | python3 -c "
+          import json,sys
+          try:
+              r = json.load(sys.stdin)
+              ok = r.get('success') is True and isinstance(r.get('data'), dict)
+              print('v1/scrape success+data object:', 'OK' if ok else 'BAD')
+              print('markdown chars:', len(r.get('data',{}).get('markdown','')))
+          except Exception as e:
+              print('v1/scrape not parseable (network dependent, NON-BLOCKING):', e)
+          "
+
+          echo '--- v2/search live (network dependent, NON-BLOCKING) ---'
+          RES=$(curl -s -m 150 -X POST http://127.0.0.1:8765/v2/search \
+            -H 'Content-Type: application/json' \
+            -d '{"query":"docker tutorial","limit":3}')
+          echo "$RES" | python3 -c "
+          import json,sys
+          try:
+              r = json.load(sys.stdin)
+              ok = r.get('success') is True and 'web' in r.get('data',{})
+              print('v2/search success+data.web:', 'OK' if ok else 'BAD')
+              print('web results:', len(r['data']['web']))
+          except Exception as e:
+              print('v2/search not parseable (network/IP dependent, NON-BLOCKING):', e)
+          "
+
+          echo '--- v2/crawl job lifecycle (async job accepted, NON-BLOCKING) ---'
+          JOB=$(curl -s -m 30 -X POST http://127.0.0.1:8765/v2/crawl \
+            -H 'Content-Type: application/json' \
+            -d '{"url":"https://example.com","limit":2}')
+          echo "$JOB" | python3 -c "
+          import json,sys
+          try:
+              r = json.load(sys.stdin)
+              print('v2/crawl job id + url:', 'OK' if (r.get('id') and r.get('url')) else 'BAD')
+          except Exception as e:
+              print('v2/crawl start not parseable (NON-BLOCKING):', e)
+          "
+
       - name: Search smoke test (multi-page aggregation, non-blocking)
         run: |
           set +e
@@ -68,6 +134,37 @@ jobs:
       - name: Cleanup
         if: always()
         run: docker rm -f gbs || true
+
+  # tag 推送时额外创建 GitHub Release(docker push 由本工作流上面的 push job 完成)
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: push
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## 新版镜像
+
+            ```
+            docker pull ghcr.io/cshdotcom/guiless-bing-search:${{ github.ref_name }}
+            ```
+
+            本版起内置 **Firecrawl API 协议兼容层**(v1 + v2 双协议),
+            任何支持自定义 Firecrawl Base URL 的客户端(OpenWebUI / Dify /
+            LangChain / firecrawl-py 等)均可直接接入。
+
+            - 部署教程: [docs/DEPLOYMENT.zh-CN.md](https://github.com/cshdotcom/GUILessBingSearch/blob/master/docs/DEPLOYMENT.zh-CN.md)
+            - Firecrawl 兼容层说明: [docs/FIRECRAWL.zh-CN.md](https://github.com/cshdotcom/GUILessBingSearch/blob/master/docs/FIRECRAWL.zh-CN.md)
+
 
   push:
     needs: smoke

@@ -46,13 +46,13 @@ python guiless_bing_search.py --profile-dir /path/to/profile
 
 ## Docker
 
-A prebuilt dual-arch (amd64/arm64) image is published via GitHub CI:
+A prebuilt amd64 image is published via GitHub CI:
 
 ```bash
 docker run -d -p 8765:8765 -v $PWD/data:/data ghcr.io/cshdotcom/guiless-bing-search:latest
 ```
 
-See [docs/DOCKER.zh-CN.md](docs/DOCKER.zh-CN.md) for the full deployment guide (Chinese), including `docker-compose.yml`, mainland-China network notes, and volume persistence.
+Full deployment guide (Chinese): [docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md) — Docker / docker compose / systemd, environment variables, mainland-China network notes, reverse proxy and FAQ.
 
 ## Usage Examples
 
@@ -143,9 +143,39 @@ platform-appropriate user data directory:
 
 Override with `--profile-dir` for portability.
 
+## Firecrawl API Compatibility
+
+Since **v0.2.0** this service also speaks the **Firecrawl API protocol (both v1 and v2)**, so any client that supports a custom Firecrawl base URL (OpenWebUI, Dify, LangChain, firecrawl-py, firecrawl-js, ...) can use this service as a drop-in Firecrawl backend — powered by the same headless QtWebEngine and Bing search engine:
+
+| Endpoint | Description |
+|---|---|
+| `POST /v1/scrape`, `POST /v2/scrape` | Scrape a single page into markdown / html / rawHtml / links / images |
+| `POST /v1/crawl`, `POST /v2/crawl` | Async site crawl (`GET /v{1,2}/crawl/{id}` for status, `.../cancel` to stop) |
+| `POST /v1/map`, `POST /v2/map` | URL discovery; with `search` it uses Bing `site:` queries |
+| `POST /v1/search`, `POST /v2/search` | Web search (v2 groups results under `data.web`) |
+| `POST /v1/batch/scrape`, `POST /v2/batch/scrape` | Batch scraping (async job) |
+
+Quick examples:
+
+```bash
+# Scrape a page as markdown (Firecrawl v1/v2 protocol)
+curl -s -X POST http://localhost:8765/v1/scrape \
+    -H "Content-Type: application/json" \
+    -d '{"url": "https://example.com"}'
+
+# Web search, Firecrawl v2 response shape
+curl -s -X POST http://localhost:8765/v2/search \
+    -H "Content-Type: application/json" \
+    -d '{"query": "Python tutorial", "limit": 5}'
+```
+
+Auth reuses `API_KEY` (`Authorization: Bearer <KEY>`); when `API_KEY` is unset the endpoints are keyless, like Firecrawl's free mode. Error bodies follow the Firecrawl shape (`{"success": false, "error": "..."}`).
+
+Full protocol details, client integration recipes and known behavioral differences: [docs/FIRECRAWL.zh-CN.md](docs/FIRECRAWL.zh-CN.md) (Chinese).
+
 ## OpenWebUI Integration
 
-While this tool is primarily designed for CLI usage, its standard HTTP JSON interface allows for local interoperability with other tools, such as [OpenWebUI](https://github.com/open-webui/open-webui).
+While this tool is primarily designed for CLI usage, its standard HTTP JSON interface allows for local interoperability with other tools, such as [OpenWebUI](https://github.com/open-webui/open-webui). Beyond the native `/search` endpoint, the built-in [Firecrawl-compatible API](#firecrawl-api-compatibility) lets OpenWebUI use this service via its native Firecrawl integration (set the Firecrawl base URL to `http://127.0.0.1:8765`).
 
 > **Note on Interoperability**
 > 

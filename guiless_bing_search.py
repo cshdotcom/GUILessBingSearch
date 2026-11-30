@@ -44,16 +44,22 @@ os.environ.setdefault(
 
 import argparse
 import base64
+import datetime
+import itertools
 import json
 import logging
 import math
 import platform
 import queue
 import random
+import re
 import signal
 import threading
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import uuid
+from collections import deque
+from html.parser import HTMLParser
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote_plus, urlparse
 
 from PySide6.QtCore import QUrl, QTimer, QObject
@@ -125,6 +131,46 @@ _EXTRACT_JS = """\
 })()
 """
 
+# Firecrawl 兼容层:通用页面抓取(/v1|v2/scrape、/crawl、/map、/batch 底层)。
+# 与搜索共用同一 QWebEnginePage,提取页面元数据/HTML/链接/图片。
+_EXTRACT_PAGE_JS = """\
+(function() {
+    function meta(name) {
+        var el = document.querySelector('meta[name="' + name + '"]');
+        if (el && el.content) return el.content;
+        el = document.querySelector('meta[property="og:' + name + '"]');
+        return (el && el.content) ? el.content : '';
+    }
+    function abs(u) {
+        try { return new URL(u, location.href).href.split('#')[0]; }
+        catch (e) { return null; }
+    }
+    var links = [], seenLink = {};
+    document.querySelectorAll('a[href]').forEach(function(a) {
+        var u = abs(a.href);
+        if (u && !seenLink[u]) { seenLink[u] = 1; links.push(u); }
+    });
+    var images = [], seenImg = {};
+    document.querySelectorAll('img[src]').forEach(function(img) {
+        var u = abs(img.src);
+        if (u && !seenImg[u]) { seenImg[u] = 1; images.push(u); }
+    });
+    return JSON.stringify({
+        title: document.title || '',
+        description: meta('description'),
+        language: (document.documentElement.getAttribute('lang')
+                   || navigator.language || ''),
+        url: location.href,
+        html: document.documentElement.outerHTML,
+        links: links,
+        images: images
+    });
+})()
+"""
+
+# 页面加载完成后的基础沉淀时间(等待 JS 渲染),叠加请求的 waitFor。
+_PAGE_SETTLE_MS = 500
+
 # Normalize screen dimensions and chrome object for offscreen mode.
 _BROWSER_INIT_JS = """\
 Object.defineProperty(navigator, 'webdriver', {get: () => false});
@@ -168,6 +214,8 @@ class _SearchRequest:
     __slots__ = ("query", "count", "results", "done",
                  "next_first", "pages", "seen_links")
 
+    kind = "search"
+
     def __init__(self, query: str, count: int):
         self.query = query
         self.count = count
@@ -178,7 +226,31 @@ class _SearchRequest:
         self.seen_links: set[str] = set()
 
 
-_search_queue: queue.Queue[_SearchRequest] = queue.Queue()
+# 搜索与页面抓取任务共用同一队列(单一 QWebEnginePage 串行处理,
+# 天然遵守 SEARCH_INTERVAL 间隔,对上游保持温和访问)。
+_task_queue: queue.Queue = queue.Queue()
+# 向后兼容别名
+_search_queue = _task_queue
+
+_page_token_seq = itertools.count(1)
+
+
+class _PageRequest:
+    """Firecrawl 兼容层的一次通用页面抓取请求。"""
+
+    kind = "page"
+
+    __slots__ = ("url", "wait_for", "timeout", "token",
+                 "result", "error", "done")
+
+    def __init__(self, url: str, wait_for: int = 0, timeout: float = 45.0):
+        self.url = url
+        self.wait_for = wait_for
+        self.timeout = timeout
+        self.token = next(_page_token_seq)
+        self.result: dict | None = None
+        self.error: str | None = None
+        self.done = threading.Event()
 
 
 def _resolve_ensearch() -> tuple[str, str, str]:
@@ -295,6 +367,17 @@ class BingEngine(QObject):
         self._current: _SearchRequest | None = None
         self._last_search_time: float = 0.0
 
+        # 统一的 loadFinished 分发(search/page 共用),
+        # 以代际号(_load_gen)作废超时放弃后的过期回调。
+        self._load_gen = 0
+        self._pending_load: tuple | None = None
+        self._page.loadFinished.connect(self._on_any_load_finished)
+
+        # 页面抓取看门狗:loadFinished 迟迟不来时强制完成请求,防引擎卡死。
+        self._page_watchdog = QTimer(self)
+        self._page_watchdog.setSingleShot(True)
+        self._page_watchdog.timeout.connect(self._on_page_watchdog)
+
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
         self._timer.start(50)
@@ -303,21 +386,32 @@ class BingEngine(QObject):
         if self._current is not None:
             return
         try:
-            self._current = _search_queue.get_nowait()
+            self._current = _task_queue.get_nowait()
         except queue.Empty:
             return
 
-        # Enforce minimum interval with random jitter to avoid causing concentrated access pressure on the server
+        # Enforce minimum interval with random jitter to avoid causing
+        # concentrated access pressure on upstream servers. Applies to both
+        # search and page-scrape tasks sharing the single engine.
         if SEARCH_INTERVAL > 0:
             elapsed = time.monotonic() - self._last_search_time
             jitter = random.uniform(0, SEARCH_INTERVAL * 0.5)
             required = SEARCH_INTERVAL + jitter
             if elapsed < required:
                 delay_ms = int((required - elapsed) * 1000)
-                QTimer.singleShot(delay_ms, self._start_search)
+                QTimer.singleShot(delay_ms, self._dispatch_current)
                 return
 
-        self._start_search()
+        self._dispatch_current()
+
+    def _dispatch_current(self):
+        """按任务类型分发到搜索或通用页面抓取流程。"""
+        task = self._current
+        assert task is not None
+        if getattr(task, "kind", "search") == "page":
+            self._start_page()
+        else:
+            self._start_search()
 
     def _start_search(self):
         assert self._current is not None
@@ -339,11 +433,29 @@ class BingEngine(QObject):
                 params.append(f"first={first}")
             url = f"{BING_BASE_URL}/search?{'&'.join(params)}"
         log.info("navigate %s", url)
-        self._page.loadFinished.connect(self._on_loaded)
+        self._begin_load(url, "search")
+
+    def _begin_load(self, url: str, kind: str, req=None):
+        """发起导航并登记待完成的 load(代际号作废过期回调)。"""
+        self._load_gen += 1
+        self._pending_load = (self._load_gen, kind, req)
         self._page.load(QUrl(url))
 
+    def _on_any_load_finished(self, ok: bool):
+        """loadFinished 统一入口:按 _pending_load 分发到搜索或页面抓取。"""
+        pending = self._pending_load
+        self._pending_load = None
+        if pending is None:
+            return  # 已被超时放弃或重复触发
+        gen, kind, req = pending
+        if gen != self._load_gen:
+            return  # 过期回调(期间又发起了新的导航)
+        if kind == "page":
+            self._handle_page_loaded(req, ok)
+        else:
+            self._on_loaded(ok)
+
     def _on_loaded(self, ok: bool):
-        self._page.loadFinished.disconnect(self._on_loaded)
         if not ok:
             log.warning("Page load failed")
             # 翻页中途加载失败:返回已聚合的部分结果(若有),而非清空
@@ -455,6 +567,74 @@ class BingEngine(QObject):
                 i, r.get("title", ""), r.get("link", ""),
             )
 
+    # ── Firecrawl 兼容:通用页面抓取(与搜索共用引擎) ─────────────
+    def _start_page(self):
+        """处理一个 _PageRequest:导航到任意 URL 并提取内容。"""
+        req = self._current
+        assert req is not None and getattr(req, "kind", "") == "page"
+        self._last_search_time = time.monotonic()
+        log.info("Scraping page: %s", req.url)
+        # 看门狗:超时后强制完成,防 loadFinished 永不到来卡死引擎
+        self._page_watchdog.start(int((req.timeout + 15.0) * 1000))
+        self._begin_load(req.url, "page", req)
+
+    def _handle_page_loaded(self, req, ok: bool):
+        if not ok:
+            req.error = "Page load failed"
+            self._finish_page()
+            return
+        log.info("Page loaded: %s", self._page.url().toString())
+        wait_ms = min(max(int(req.wait_for), 0), 5000)
+        token = req.token
+        QTimer.singleShot(
+            _PAGE_SETTLE_MS + wait_ms,
+            lambda: self._extract_page(token),
+        )
+
+    def _extract_page(self, token: int):
+        req = self._current
+        if (req is None or getattr(req, "kind", "") != "page"
+                or req.token != token):
+            return  # 过期回调(看门狗已放弃该请求)
+        self._page.runJavaScript(
+            _EXTRACT_PAGE_JS, 0,
+            lambda data, t=token: self._on_page_extracted(t, data),
+        )
+
+    def _on_page_extracted(self, token: int, data):
+        req = self._current
+        if (req is None or getattr(req, "kind", "") != "page"
+                or req.token != token):
+            return  # 过期回调
+        payload = _parse_js(data)
+        if isinstance(payload, dict) and payload.get("html"):
+            req.result = payload
+            req.result.setdefault("url", req.url)
+        else:
+            req.error = "Failed to extract page content"
+        self._finish_page()
+
+    def _on_page_watchdog(self):
+        req = self._current
+        if req is None or getattr(req, "kind", "") != "page":
+            return
+        log.warning("Page watchdog fired (load too slow): %s", req.url)
+        self._finish_page(error="Request Timeout")
+
+    def _finish_page(self, error: str | None = None):
+        req = self._current
+        if req is None or getattr(req, "kind", "") != "page":
+            return
+        self._current = None
+        self._pending_load = None
+        self._load_gen += 1  # 作废可能在途的 loadFinished 回调
+        self._page_watchdog.stop()
+        if error and not req.error:
+            req.error = error
+        log.info("Page scrape done: %s (error=%s)",
+                 req.url, req.error or "none")
+        req.done.set()
+
 
 def scrape_bing(query: str, count: int = 10) -> list[dict]:
     """Enqueue a search request and block until results are ready.
@@ -472,6 +652,23 @@ def scrape_bing(query: str, count: int = 10) -> list[dict]:
     if not req.done.wait(timeout=timeout):
         log.warning("Search timed out: '%s'", query)
     return req.results
+
+
+def scrape_page(url: str, wait_for: int = 0,
+                timeout: float = 45.0) -> _PageRequest:
+    """Enqueue a page-scrape request and block until it is ready.
+
+    Firecrawl 兼容层核心原语:用与搜索相同的 QtWebEngine 无头内核
+    渲染任意 URL,返回页面元数据/HTML/链接/图片(见 _EXTRACT_PAGE_JS)。
+    调用方负责检查 ``req.error`` 与 ``req.result``。
+    """
+    req = _PageRequest(url, wait_for, timeout)
+    _task_queue.put(req)
+    if not req.done.wait(timeout=min(max(timeout, 5.0), 120.0) + 20.0):
+        if not req.error:
+            req.error = "Request Timeout"
+        log.warning("Page scrape timed out: %s", url)
+    return req
 
 
 def _format_results_markdown(results: list[dict]) -> str:
@@ -499,6 +696,633 @@ def _format_results_markdown(results: list[dict]) -> str:
     return "\n".join(lines).strip()
 
 
+# ══════════════════════════════════════════════════════════════════
+# Firecrawl API 兼容层(v1 + v2 双协议)
+#
+# 在既有 /search、/mcp 之上,额外暴露 Firecrawl 协议端点,使任何
+# 支持"自定义 Firecrawl API Base URL"的客户端(OpenWebUI、Dify、
+# LangChain、firecrawl-py 等)可以无改动接入本服务:
+#   POST /v1/scrape   POST /v2/scrape    单页抓取 → markdown/html/links
+#   POST /v1/crawl    POST /v2/crawl     站点爬取(异步 job)
+#   GET  /v1/crawl/{id}  GET /v2/crawl/{id}   查询爬取进度/结果
+#   POST /v1/crawl/{id}/cancel            取消爬取
+#   POST /v1/map      POST /v2/map        站点链接发现(支持 site: 搜索)
+#   POST /v1/search   POST /v2/search     Web 搜索(Bing 引擎)
+#   POST /v1/batch/scrape  POST /v2/batch/scrape  批量抓取(异步 job)
+# 详细协议差异(如 v1 crawl 的 current 字段、v2 map 的对象数组)
+# 按 Firecrawl 官方文档实现。
+# ══════════════════════════════════════════════════════════════════
+
+_FC_MAX_CRAWL_PAGES = 20     # 自托管单任务抓取页数上限(引擎串行,保护上游)
+_FC_SCRAPE_TIMEOUT = 45.0    # 单页抓取默认超时(秒)
+_FC_SEARCH_SCRAPE_MAX = 5    # search 带 scrapeOptions 时最多抓取的结果数
+_FC_DEFAULT_SEARCH_LIMIT = 5
+_FC_JOB_TTL_SECONDS = 24 * 3600  # crawl/batch 任务结果保留时长
+
+
+class _MainContentProbe(HTMLParser):
+    """快速探测页面是否含主内容容器。
+
+    <main>/<article>/[role=main]/常见内容 id 命中任一即认为存在,
+    转换器据此进入"主内容模式"(剥离 nav/footer/aside 等外围)。
+    """
+
+    _MAIN_IDS = frozenset({
+        "content", "main", "post", "post-content", "article",
+        "article-body", "page-content", "main-content", "primary",
+    })
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.found:
+            return
+        if tag in ("main", "article"):
+            self.found = True
+            return
+        d = dict(attrs)
+        if d.get("role") == "main" or d.get("id") in self._MAIN_IDS:
+            self.found = True
+
+
+class _HtmlToMarkdown(HTMLParser):
+    """轻量 HTML→Markdown 转换器(标准库实现,零额外依赖)。
+
+    设计取舍(服务于 Firecrawl markdown 格式兼容):
+    - 支持:标题/段落/链接/图片/强调/行内代码/引用块/列表/表格/分隔线
+    - main_mode 时只输出主内容容器,并跳过 nav/footer/aside/header/form
+    - include/exclude 选择器支持 "tag"、".class"、"#id" 三种简化形式
+    - <pre> 内容按原样保留在 ``` 围栏内(已知限制:输出后处理会折叠
+      代码块内 3 个以上的连续空行)
+    """
+
+    _HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+    _SKIP_ALWAYS = frozenset({
+        "script", "style", "noscript", "template", "svg", "head",
+        "iframe", "canvas", "audio", "video", "object", "embed",
+        "select", "textarea", "button", "input",
+    })
+    _SKIP_MAIN_ONLY = frozenset({"nav", "footer", "aside", "header", "form"})
+    _BLOCKS = frozenset({
+        "p", "div", "section", "article", "main", "figure", "figcaption",
+        "details", "summary", "dt", "dd", "address", "fieldset", "center",
+    })
+
+    def __init__(self, main_mode: bool = False,
+                 include_tags=None, exclude_tags=None):
+        super().__init__(convert_charrefs=True)
+        self._main_mode = main_mode
+        self._include = self._norm_sel(include_tags)
+        self._exclude = self._norm_sel(exclude_tags)
+        self._parts: list[str] = []
+        self._depth = 0
+        self._skip_depth: int | None = None
+        self._exclude_depth: int | None = None
+        self._include_depth: int | None = None
+        self._main_depth: int | None = None
+        self._main_left = False
+        self._in_pre = 0
+        self._list_stack: list[tuple[str, int]] = []
+        self._a_marks: list[tuple[int, str | None]] = []
+        self._bq_marks: list[int] = []
+        self._rows: list[list[str]] | None = None
+        self._cells: list[str] | None = None
+        self._cell: list[str] | None = None
+
+    # -- 选择器归一化: "tag" / ".class" / "#id" --------------------
+    @staticmethod
+    def _norm_sel(sels) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for s in sels or []:
+            s = (s or "").strip()
+            if not s:
+                continue
+            if s.startswith("."):
+                out.append(("class", s[1:]))
+            elif s.startswith("#"):
+                out.append(("id", s[1:]))
+            else:
+                tag = re.split(r"[.#]", s, 1)[0].strip().lower()
+                if tag:
+                    out.append(("tag", tag))
+        return out
+
+    def _match_sels(self, sels, tag: str, attrs) -> bool:
+        if not sels:
+            return False
+        d = None
+        for kind, val in sels:
+            if kind == "tag":
+                if tag == val:
+                    return True
+            else:
+                if d is None:
+                    d = dict(attrs)
+                if kind == "id" and d.get("id") == val:
+                    return True
+                if (kind == "class"
+                        and val in (d.get("class") or "").split()):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_main_container(tag: str, attrs) -> bool:
+        if tag in ("main", "article"):
+            return True
+        d = dict(attrs)
+        return (d.get("role") == "main"
+                or d.get("id") in _MainContentProbe._MAIN_IDS)
+
+    def _active(self) -> bool:
+        """当前文本是否应输出(未被跳过/排除,且在许可范围与主内容内)。"""
+        if self._skip_depth is not None or self._exclude_depth is not None:
+            return False
+        if self._include:
+            # 指定了 includeTags 时,仅匹配元素子树内可输出
+            if self._include_depth is None:
+                return False
+            if self._depth < self._include_depth:
+                return False
+        if self._main_mode:
+            if self._main_depth is None:
+                return False  # 主内容容器之前的部分(header 等)
+            return self._depth >= self._main_depth
+        return True
+
+    def _emit(self, text: str):
+        if self._cell is not None:
+            self._cell.append(text)
+        else:
+            self._parts.append(text)
+
+    # -- 事件处理 --------------------------------------------------
+    def handle_starttag(self, tag, attrs):
+        self._depth += 1
+        if self._skip_depth is None and (
+                tag in self._SKIP_ALWAYS
+                or (self._main_mode and tag in self._SKIP_MAIN_ONLY)):
+            self._skip_depth = self._depth
+            return
+        if self._skip_depth is not None:
+            return
+        if (self._exclude_depth is None
+                and self._match_sels(self._exclude, tag, attrs)):
+            self._exclude_depth = self._depth
+            return
+        if self._exclude_depth is not None:
+            return
+        if (self._main_mode and self._main_depth is None
+                and not self._main_left
+                and self._is_main_container(tag, attrs)):
+            self._main_depth = self._depth
+        if (self._include_depth is None and self._include
+                and self._match_sels(self._include, tag, attrs)):
+            self._include_depth = self._depth
+        if not self._active():
+            return
+        if self._in_pre:
+            return  # pre 内的标签原样忽略,文本照收
+        if tag == "pre":
+            self._in_pre += 1
+            self._emit("\n\n```\n")
+        elif tag in self._HEADINGS:
+            self._emit("\n\n" + "#" * self._HEADINGS[tag] + " ")
+        elif tag == "br":
+            self._emit("\n")
+        elif tag == "hr":
+            self._emit("\n\n---\n\n")
+        elif tag == "blockquote":
+            self._bq_marks.append(len(self._parts))
+            self._emit("\n\n")
+        elif tag in ("ul", "ol"):
+            self._list_stack.append((tag, 0))
+            self._emit("\n\n")
+        elif tag == "li":
+            marker = "-"
+            if self._list_stack and self._list_stack[-1][0] == "ol":
+                idx = self._list_stack[-1][1] + 1
+                self._list_stack[-1] = ("ol", idx)
+                marker = f"{idx}."
+            indent = "  " * max(len(self._list_stack) - 1, 0)
+            self._emit("\n" + indent + marker + " ")
+        elif tag == "table":
+            self._rows = []
+        elif tag == "tr" and self._rows is not None:
+            self._cells = []
+        elif tag in ("td", "th") and self._cells is not None:
+            self._cell = []
+        elif tag == "a":
+            d = dict(attrs)
+            href = d.get("href") or None
+            if href and href.startswith(
+                    ("javascript:", "mailto:", "tel:", "data:")):
+                href = None
+            self._a_marks.append((len(self._parts), href))
+        elif tag == "img":
+            d = dict(attrs)
+            src = d.get("src") or d.get("data-src") or ""
+            alt = (d.get("alt") or "").strip()
+            alt = alt.replace("[", "(").replace("]", ")")
+            if src:
+                self._emit(f"![{alt}]({src})")
+        elif tag in ("strong", "b"):
+            self._emit("**")
+        elif tag in ("em", "i"):
+            self._emit("*")
+        elif tag in ("code", "kbd", "samp"):
+            self._emit("`")
+        elif tag in ("del", "s", "strike"):
+            self._emit("~~")
+        elif tag in self._BLOCKS:
+            self._emit("\n\n")
+
+    def handle_endtag(self, tag):
+        if self._skip_depth is not None:
+            if self._depth == self._skip_depth:
+                self._skip_depth = None
+            self._depth -= 1
+            return
+        if self._exclude_depth is not None:
+            if self._depth == self._exclude_depth:
+                self._exclude_depth = None
+            self._depth -= 1
+            return
+        was_active = self._active()
+        if was_active and self._in_pre:
+            if tag == "pre":
+                self._in_pre -= 1
+                self._emit("\n```\n\n")
+        elif was_active:
+            if tag in self._HEADINGS:
+                self._emit("\n\n")
+            elif tag in ("ul", "ol"):
+                if self._list_stack:
+                    self._list_stack.pop()
+                self._emit("\n\n")
+            elif tag == "li":
+                self._emit("\n")
+            elif tag == "blockquote":
+                if self._bq_marks:
+                    mark = self._bq_marks.pop()
+                    block = "".join(self._parts[mark:])
+                    quoted = "\n".join(
+                        ("> " + ln).rstrip()
+                        for ln in block.split("\n")
+                    )
+                    self._parts[mark:] = [quoted]
+            elif tag in ("td", "th") and self._cell is not None:
+                text = "".join(self._cell).strip()
+                text = text.replace("\n", " ").replace("|", "\\|")
+                self._cell = None
+                if self._cells is not None:
+                    self._cells.append(text)
+            elif tag == "tr" and self._cells is not None:
+                if self._rows is not None and self._cells:
+                    self._rows.append(self._cells)
+                self._cells = None
+            elif tag == "table" and self._rows is not None:
+                self._emit(self._render_table(self._rows))
+                self._rows = None
+            elif tag == "a":
+                if self._a_marks:
+                    mark, href = self._a_marks.pop()
+                    if href:
+                        text = "".join(self._parts[mark:]).strip()
+                        text = " ".join(text.split()) or href
+                        self._parts[mark:] = [f"[{text}]({href})"]
+            elif tag in ("strong", "b"):
+                self._emit("**")
+            elif tag in ("em", "i"):
+                self._emit("*")
+            elif tag in ("code", "kbd", "samp"):
+                self._emit("`")
+            elif tag in ("del", "s", "strike"):
+                self._emit("~~")
+            elif tag in self._BLOCKS:
+                self._emit("\n\n")
+        self._depth -= 1
+        if self._main_depth is not None and self._depth < self._main_depth:
+            # 离开主内容容器:其后内容(footer 等)不再输出
+            self._main_left = True
+            self._main_depth = None
+        if (self._include_depth is not None
+                and self._depth < self._include_depth):
+            self._include_depth = None
+
+    def handle_data(self, data):
+        if not data:
+            return
+        if (self._skip_depth is not None
+                or self._exclude_depth is not None or not self._active()):
+            return
+        if self._in_pre:
+            self._emit(data)
+            return
+        if not data.strip():
+            if self._cell is None:
+                self._emit(" ")
+            return
+        self._emit(data)
+
+    @staticmethod
+    def _render_table(rows: list[list[str]]) -> str:
+        if not rows:
+            return ""
+        width = max(len(r) for r in rows)
+        for r in rows:
+            r.extend([""] * (width - len(r)))
+        lines = ["| " + " | ".join(rows[0]) + " |"]
+        lines.append("|" + "|".join([" --- "] * width) + "|")
+        for r in rows[1:]:
+            lines.append("| " + " | ".join(r) + " |")
+        return "\n\n" + "\n".join(lines) + "\n\n"
+
+    def getvalue(self) -> str:
+        text = "".join(self._parts)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"[ \t]{2,}", " ", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def _html_to_markdown(html: str, only_main_content: bool = True,
+                      include_tags=None, exclude_tags=None) -> str:
+    """将 HTML 转为 Markdown;only_main_content 且存在主容器时自动聚焦。"""
+    if not html:
+        return ""
+    main_mode = bool(only_main_content)
+    if main_mode:
+        probe = _MainContentProbe()
+        try:
+            probe.feed(html)
+            probe.close()
+        except Exception:
+            pass
+        main_mode = probe.found
+    conv = _HtmlToMarkdown(
+        main_mode=main_mode,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+    )
+    try:
+        conv.feed(html)
+        conv.close()
+    except Exception as exc:  # 解析异常时降级为剥标签的纯文本
+        log.warning("Markdown conversion failed, falling back: %s", exc)
+        text = re.sub(r"<[^>]+>", " ", html)
+        return " ".join(text.split())[:20000]
+    return conv.getvalue()
+
+
+def _fc_parse_formats(raw) -> tuple[set[str], list[str]]:
+    """解析 Firecrawl formats 参数(字符串或对象),返回 (支持集, 警告)。"""
+    supported = {"markdown", "html", "rawHtml", "links", "images"}
+    known_unsupported = {
+        "screenshot", "json", "summary", "changeTracking", "branding",
+        "product", "attributes", "rawBase64", "question", "highlights",
+    }
+    if raw is None:
+        return {"markdown"}, []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return {"markdown"}, ["formats must be an array; using ['markdown']"]
+    formats: set[str] = set()
+    warnings: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            name = item
+        elif isinstance(item, dict):
+            name = item.get("type") or ""
+        else:
+            continue
+        if name in supported:
+            formats.add(name)
+        elif name in known_unsupported:
+            warnings.append(
+                f"format '{name}' is not supported by this backend "
+                f"and was ignored"
+            )
+        elif name:
+            warnings.append(f"unknown format '{name}' ignored")
+    if not formats:
+        formats = {"markdown"}
+    return formats, warnings
+
+
+def _fc_document(result: dict, formats: set[str], only_main: bool,
+                 include_tags=None, exclude_tags=None) -> dict:
+    """由 _EXTRACT_PAGE_JS 的结果构造 Firecrawl scrape 文档对象。"""
+    html = result.get("html") or ""
+    doc: dict = {}
+    if "markdown" in formats:
+        doc["markdown"] = _html_to_markdown(
+            html, only_main, include_tags, exclude_tags,
+        )
+    if "html" in formats:
+        doc["html"] = html
+    if "rawHtml" in formats:
+        doc["rawHtml"] = html
+    if "links" in formats:
+        doc["links"] = result.get("links") or []
+    if "images" in formats:
+        doc["images"] = result.get("images") or []
+    source_url = result.get("url") or ""
+    doc["metadata"] = {
+        "title": result.get("title") or "",
+        "description": result.get("description") or "",
+        "language": result.get("language") or "",
+        "keywords": "",
+        "sourceURL": source_url,
+        "url": source_url,
+        "statusCode": 200,
+        "error": None,
+    }
+    return doc
+
+
+def _clamp_int(value, lo: int, hi: int, default: int) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+def _iso_utc(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(
+        ts, tz=datetime.timezone.utc,
+    ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _registered_domain(host: str) -> str:
+    parts = host.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host
+
+
+class _CrawlJob:
+    """一次 crawl/batch 异步任务(后台线程串行抓取)。"""
+
+    __slots__ = (
+        "id", "status", "queue", "seen", "results", "errors", "limit",
+        "discovery", "seed_host", "seed_domain", "allow_external",
+        "allow_subdomains", "include_paths", "exclude_paths",
+        "regex_on_full_url", "formats", "only_main", "include_tags",
+        "exclude_tags", "wait_for", "cancel", "created_at", "expires_at",
+    )
+
+    def __init__(self, seed_urls, *, discovery: bool, limit: int,
+                 allow_external: bool, allow_subdomains: bool,
+                 include_paths, exclude_paths, regex_on_full_url: bool,
+                 formats: set[str], only_main: bool, include_tags,
+                 exclude_tags, wait_for: int):
+        self.id = str(uuid.uuid4())
+        self.status = "scraping"
+        self.queue = deque(seed_urls)
+        self.seen: set[str] = set()
+        self.results: list[dict] = []
+        self.errors: list[dict] = []
+        self.limit = limit
+        self.discovery = discovery
+        first_host = (urlparse(seed_urls[0]).hostname or "").lower() \
+            if seed_urls else ""
+        self.seed_host = first_host
+        self.seed_domain = _registered_domain(first_host)
+        self.allow_external = allow_external
+        self.allow_subdomains = allow_subdomains
+        self.include_paths = include_paths or []
+        self.exclude_paths = exclude_paths or []
+        self.regex_on_full_url = regex_on_full_url
+        self.formats = formats
+        self.only_main = only_main
+        self.include_tags = include_tags
+        self.exclude_tags = exclude_tags
+        self.wait_for = wait_for
+        self.cancel = threading.Event()
+        self.created_at = time.time()
+        self.expires_at = self.created_at + _FC_JOB_TTL_SECONDS
+
+
+_crawl_jobs: dict[str, _CrawlJob] = {}
+_crawl_jobs_lock = threading.Lock()
+
+# 爬取时忽略的明显非页面资源后缀
+_CRAWL_SKIP_EXT = (
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css",
+    ".js", ".mjs", ".json", ".xml", ".zip", ".tar", ".gz", ".tgz",
+    ".mp4", ".mp3", ".avi", ".mov", ".pdf", ".woff", ".woff2", ".ttf",
+    ".eot", ".apk", ".exe", ".dmg",
+)
+
+
+def _gc_crawl_jobs():
+    """清理过期与超量的历史任务(调用方需持锁)。"""
+    now = time.time()
+    for jid in [j for j, job in _crawl_jobs.items()
+                if job.expires_at < now]:
+        del _crawl_jobs[jid]
+    while len(_crawl_jobs) > 100:
+        oldest = min(_crawl_jobs.values(), key=lambda j: j.created_at)
+        _crawl_jobs.pop(oldest.id, None)
+
+
+def _crawl_link_allowed(link: str, job: _CrawlJob) -> bool:
+    """判断链接是否可入爬取队列(域名范围 + 路径正则 + 资源过滤)。"""
+    try:
+        p = urlparse(link)
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    host = p.hostname.lower()
+    if host != job.seed_host:
+        if (job.allow_subdomains
+                and host.endswith("." + job.seed_domain)):
+            pass
+        elif job.allow_external:
+            pass
+        else:
+            return False
+    if p.path.lower().endswith(_CRAWL_SKIP_EXT):
+        return False
+    target = link if job.regex_on_full_url else (p.path or "/")
+    try:
+        for pat in job.include_paths:
+            if not re.search(pat, target):
+                return False
+        for pat in job.exclude_paths:
+            if re.search(pat, target):
+                return False
+    except re.error:
+        return False
+    return True
+
+
+def _crawl_worker(job: _CrawlJob):
+    """后台串行抓取:每页经由引擎队列(自动遵守 SEARCH_INTERVAL)。"""
+    log.info("Crawl job %s started (limit=%d, discovery=%s)",
+             job.id, job.limit, job.discovery)
+    while not job.cancel.is_set():
+        if not job.queue or len(job.results) >= job.limit:
+            break
+        url = job.queue.popleft()
+        if url in job.seen:
+            continue
+        job.seen.add(url)
+        req = scrape_page(url, wait_for=job.wait_for,
+                          timeout=_FC_SCRAPE_TIMEOUT)
+        if req.error or not req.result:
+            job.errors.append(
+                {"url": url, "error": req.error or "scrape failed"},
+            )
+            continue
+        job.results.append(_fc_document(
+            req.result, job.formats, job.only_main,
+            job.include_tags, job.exclude_tags,
+        ))
+        if job.discovery:
+            for link in req.result.get("links") or []:
+                if len(job.seen) + len(job.queue) >= job.limit:
+                    break
+                if link not in job.seen and _crawl_link_allowed(link, job):
+                    job.queue.append(link)
+    job.status = "cancelled" if job.cancel.is_set() else "completed"
+    log.info("Crawl job %s %s (%d pages, %d errors)",
+             job.id, job.status, len(job.results), len(job.errors))
+
+
+def _start_crawl_job(seed_urls, *, discovery: bool = True, limit: int = 10,
+                     allow_external: bool = False, allow_subdomains: bool = False,
+                     include_paths=None, exclude_paths=None,
+                     regex_on_full_url: bool = False, formats=None,
+                     only_main: bool = True, include_tags=None,
+                     exclude_tags=None, wait_for: int = 0) -> _CrawlJob:
+    seeds = [u.strip() for u in seed_urls if isinstance(u, str) and u.strip()]
+    job = _CrawlJob(
+        seeds, discovery=discovery, limit=limit,
+        allow_external=allow_external, allow_subdomains=allow_subdomains,
+        include_paths=include_paths, exclude_paths=exclude_paths,
+        regex_on_full_url=regex_on_full_url,
+        formats=formats or {"markdown"}, only_main=only_main,
+        include_tags=include_tags, exclude_tags=exclude_tags,
+        wait_for=wait_for,
+    )
+    with _crawl_jobs_lock:
+        _gc_crawl_jobs()
+        _crawl_jobs[job.id] = job
+    threading.Thread(target=_crawl_worker, args=(job,), daemon=True).start()
+    return job
+
+
+def _fc_get_job(job_id: str) -> _CrawlJob | None:
+    with _crawl_jobs_lock:
+        return _crawl_jobs.get(job_id)
+
+
 class SearchHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         log.info(fmt, *args)
@@ -508,6 +1332,8 @@ class SearchHandler(BaseHTTPRequestHandler):
 
         Returns True if the request is authorized.
         When API_KEY is empty (default), all requests are allowed.
+        401 响应体采用 Firecrawl 兼容格式(success/error),
+        同时支持 Firecrawl v1 风格的 ?api_key= 查询参数。
         """
         if not API_KEY:
             return True
@@ -516,7 +1342,13 @@ class SearchHandler(BaseHTTPRequestHandler):
             token = auth[7:].strip()
             if token == API_KEY:
                 return True
-        self._send_json({"error": "unauthorized"}, 401)
+        _, _, query = self.path.partition("?")
+        if query:
+            if parse_qs(query).get("api_key", [""])[0] == API_KEY:
+                return True
+        self._send_json(
+            {"success": False, "error": "Unauthorized: Invalid token"}, 401,
+        )
         return False
 
     def _send_json(self, data, status: int = 200):
@@ -666,7 +1498,7 @@ class SearchHandler(BaseHTTPRequestHandler):
                     "capabilities": {"tools": {}},
                     "serverInfo": {
                         "name": "guiless-bing-search",
-                        "version": "0.1.0",
+                        "version": "0.2.0",
                     },
                 },
             )
@@ -695,23 +1527,509 @@ class SearchHandler(BaseHTTPRequestHandler):
 
         self._send_mcp_error(request_id, -32601, "Method not found")
 
-    def do_GET(self):
-        if self.path == "/health":
-            self._send_json({"status": "ok"})
+    # ── Firecrawl 兼容端点(v1 + v2 双协议) ───────────────────────
+
+    def _fc_error(self, status: int, message: str, **extra):
+        """Firecrawl 统一错误响应:{"success": false, "error": "..."}。"""
+        payload = {"success": False, "error": message}
+        payload.update(extra)
+        self._send_json(payload, status)
+
+    def _fc_read_body(self) -> dict | None:
+        """读取 JSON 请求体,错误响应用 Firecrawl 格式。"""
+        length = int(self.headers.get("Content-Length", 0))
+        if length == 0:
+            self._fc_error(400, "Bad Request",
+                           details={"reason": "empty body"})
+            return None
+        try:
+            data = json.loads(self.rfile.read(length))
+        except json.JSONDecodeError:
+            self._fc_error(400, "Bad Request",
+                           details={"reason": "invalid JSON"})
+            return None
+        if not isinstance(data, dict):
+            self._fc_error(400, "Bad Request",
+                           details={"reason": "body must be a JSON object"})
+            return None
+        return data
+
+    @staticmethod
+    def _fc_require_url(body: dict) -> tuple[str, str | None]:
+        """校验 url 字段,返回 (url, error)。error 为 None 表示通过。"""
+        url = body.get("url")
+        if not isinstance(url, str) or not url.strip():
+            return "", "Invalid URL: the url field is required"
+        target = url.strip()
+        parsed = urlparse(target)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "", "Invalid URL: an absolute http(s) URL is required"
+        return target, None
+
+    def _fc_scrape(self, version: int):
+        """POST /v1|v2/scrape:单页抓取 → markdown/html/rawHtml/links/images。"""
+        body = self._fc_read_body()
+        if body is None:
+            return
+        target, err = self._fc_require_url(body)
+        if err:
+            return self._fc_error(400, err)
+        formats, warnings = _fc_parse_formats(body.get("formats"))
+        only_main = body.get("onlyMainContent", True)
+        if not isinstance(only_main, bool):
+            only_main = True
+        wait_for = _clamp_int(body.get("waitFor", 0), 0, 5000, 0)
+        timeout_ms = _clamp_int(body.get("timeout", 60000), 1000, 120000,
+                                60000)
+        req = scrape_page(target, wait_for=wait_for,
+                          timeout=timeout_ms / 1000.0)
+        if req.error:
+            status = 408 if "timeout" in req.error.lower() else 502
+            return self._fc_error(status, f"Scrape failed: {req.error}")
+        doc = _fc_document(req.result or {}, formats, only_main,
+                           body.get("includeTags") or [],
+                           body.get("excludeTags") or [])
+        payload = {"success": True, "data": doc}
+        if warnings:
+            payload["warning"] = "; ".join(warnings)
+        log.info("Firecrawl v%d scrape: %s -> %d chars markdown",
+                 version, target, len(doc.get("markdown") or ""))
+        self._send_json(payload)
+
+    def _fc_crawl(self, version: int):
+        """POST /v1|v2/crawl:启动异步站点爬取任务。"""
+        body = self._fc_read_body()
+        if body is None:
+            return
+        target, err = self._fc_require_url(body)
+        if err:
+            return self._fc_error(400, err)
+        raw_limit = body.get("limit", 10)
+        limit = _clamp_int(raw_limit, 1, _FC_MAX_CRAWL_PAGES, 10)
+        warnings = []
+        if isinstance(raw_limit, int) and raw_limit > _FC_MAX_CRAWL_PAGES:
+            warnings.append(
+                f"limit capped at {_FC_MAX_CRAWL_PAGES} pages "
+                f"on this self-hosted backend",
+            )
+        include_paths = [p for p in (body.get("includePaths") or [])
+                         if isinstance(p, str) and p]
+        exclude_paths = [p for p in (body.get("excludePaths") or [])
+                         if isinstance(p, str) and p]
+        for pat in include_paths + exclude_paths:
+            try:
+                re.compile(pat)
+            except re.error:
+                return self._fc_error(
+                    400, f"Bad Request: invalid regex pattern: {pat}",
+                )
+        scrape_options = body.get("scrapeOptions") or {}
+        if not isinstance(scrape_options, dict):
+            scrape_options = {}
+        formats, warn1 = _fc_parse_formats(scrape_options.get("formats"))
+        warnings.extend(warn1)
+        only_main = scrape_options.get("onlyMainContent", True)
+        if not isinstance(only_main, bool):
+            only_main = True
+        wait_for = _clamp_int(scrape_options.get("waitFor", 0), 0, 5000, 0)
+        job = _start_crawl_job(
+            [target], discovery=True, limit=limit,
+            allow_external=bool(body.get("allowExternalLinks", False)),
+            allow_subdomains=bool(body.get("allowSubdomains", False)),
+            include_paths=include_paths, exclude_paths=exclude_paths,
+            regex_on_full_url=bool(body.get("regexOnFullURL", False)),
+            formats=formats, only_main=only_main,
+            include_tags=scrape_options.get("includeTags") or [],
+            exclude_tags=scrape_options.get("excludeTags") or [],
+            wait_for=wait_for,
+        )
+        payload = {
+            "success": True,
+            "id": job.id,
+            "url": f"/v{version}/crawl/{job.id}",
+        }
+        if warnings:
+            payload["warning"] = "; ".join(warnings)
+        self._send_json(payload)
+
+    def _fc_crawl_status(self, version: int, job_id: str, query: str,
+                         batch: bool = False):
+        """GET /v1|v2/crawl/{id} 与 /v1|v2/batch/scrape/{id}:任务状态。
+
+        v1 客户端读 current/v2 读 completed,两者都返回(超集)。
+        """
+        job = _fc_get_job(job_id)
+        if job is None:
+            return self._fc_error(404, f"Crawl job not found: {job_id}")
+        qs = parse_qs(query or "")
+        skip = _clamp_int(qs.get("skip", ["0"])[0], 0, 10**6, 0)
+        limit = _clamp_int(qs.get("limit", ["1000"])[0], 1, 1000, 1000)
+        total = max(len(job.seen) + len(job.queue), len(job.results))
+        payload = {
+            "success": True,
+            "status": job.status,
+            "current": len(job.results),      # v1 字段
+            "completed": len(job.results),    # v2 字段
+            "total": total,
+            "creditsUsed": len(job.results),  # 自托管无信用概念,以页数计
+            "expiresAt": _iso_utc(job.expires_at),
+        }
+        if job.status != "scraping":
+            payload["data"] = job.results[skip: skip + limit]
+            if skip + limit < len(job.results):
+                base = "batch/scrape" if batch else "crawl"
+                payload["next"] = (
+                    f"/v{version}/{base}/{job.id}?skip={skip + limit}"
+                )
+        self._send_json(payload)
+
+    def _fc_crawl_cancel(self, version: int, job_id: str):
+        """POST /v1|v2/crawl/{id}/cancel 与 DELETE /v1|v2/crawl/{id}。"""
+        job = _fc_get_job(job_id)
+        if job is None:
+            return self._fc_error(404, f"Crawl job not found: {job_id}")
+        job.cancel.set()
+        job.status = "cancelled"
+        log.info("Crawl job %s cancelled", job_id)
+        self._send_json({"success": True, "status": "cancelled"})
+
+    def _fc_crawl_errors(self, version: int, job_id: str):
+        """GET /v1|v2/crawl/errors/{id}:任务内单页错误列表。"""
+        job = _fc_get_job(job_id)
+        if job is None:
+            return self._fc_error(404, f"Crawl job not found: {job_id}")
+        self._send_json({"success": True, "errors": list(job.errors)})
+
+    def _fc_map(self, version: int):
+        """POST /v1|v2/map:站点链接发现。
+
+        带 search 参数时用 Bing `site:` 检索(Firecrawl 同款行为);
+        否则抓取种子页提取同域/子域链接。
+        v1 返回字符串数组,v2 返回对象数组。
+        """
+        body = self._fc_read_body()
+        if body is None:
+            return
+        target, err = self._fc_require_url(body)
+        if err:
+            return self._fc_error(400, err)
+        limit = _clamp_int(body.get("limit", 100), 1, 200, 100)
+        search = body.get("search")
+        include_subdomains = body.get("includeSubdomains", True)
+        if not isinstance(include_subdomains, bool):
+            include_subdomains = True
+        host = (urlparse(target).hostname or "").lower()
+        domain = _registered_domain(host)
+
+        entries: list[dict] = []
+        if isinstance(search, str) and search.strip():
+            results = scrape_bing(
+                f"site:{host} {search.strip()}",
+                count=min(limit, 30),
+            )
+            for r in results:
+                link = r.get("link") or ""
+                if not link:
+                    continue
+                entries.append({
+                    "url": link,
+                    "title": r.get("title") or "",
+                    "description": r.get("snippet") or "",
+                })
         else:
-            if not self._check_auth():
-                return
-            self._send_json({"error": "not found"}, 404)
+            req = scrape_page(target, timeout=_FC_SCRAPE_TIMEOUT)
+            if req.error:
+                status = 408 if "timeout" in req.error.lower() else 502
+                return self._fc_error(status,
+                                      f"Map failed: {req.error}")
+            seed_host = (urlparse(target).hostname or "").lower()
+            for link in req.result.get("links") or []:
+                if len(entries) >= limit:
+                    break
+                try:
+                    lh = (urlparse(link).hostname or "").lower()
+                except Exception:
+                    continue
+                if lh == seed_host or (
+                        include_subdomains
+                        and lh.endswith("." + domain)):
+                    entries.append({"url": link})
+        if version == 1:
+            self._send_json({"success": True,
+                             "links": [e["url"] for e in entries]})
+        else:
+            self._send_json({"success": True, "links": entries})
+
+    def _fc_search(self, version: int):
+        """POST /v1|v2/search:Bing Web 搜索。
+
+        v2: data 按 sources 分组(本后端仅支持 web);
+        v1: data 为对象数组(markdown/metadata)。
+        带 scrapeOptions 时逐条抓取结果页(上限 _FC_SEARCH_SCRAPE_MAX)。
+        """
+        body = self._fc_read_body()
+        if body is None:
+            return
+        query = body.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return self._fc_error(
+                400, "Bad Request", details={"query": "query is required"},
+            )
+        limit = _clamp_int(body.get("limit", _FC_DEFAULT_SEARCH_LIMIT),
+                           1, 30, _FC_DEFAULT_SEARCH_LIMIT)
+        warnings: list[str] = []
+
+        sources = body.get("sources")
+        if isinstance(sources, list) and sources:
+            unsupported = [s for s in sources if s != "web"]
+            if unsupported:
+                warnings.append(
+                    "sources " + str(unsupported)
+                    + " are not supported; only 'web' results are returned",
+                )
+        if body.get("tbs"):
+            warnings.append("tbs is not supported and was ignored")
+        if body.get("categories"):
+            warnings.append("categories are not supported and was ignored")
+
+        # includeDomains/excludeDomains → Bing site:/-site: 语法
+        include_domains = [d for d in (body.get("includeDomains") or [])
+                           if isinstance(d, str) and d.strip()]
+        exclude_domains = [d for d in (body.get("excludeDomains") or [])
+                           if isinstance(d, str) and d.strip()]
+        if include_domains and exclude_domains:
+            return self._fc_error(
+                400, "Bad Request",
+                details={"includeDomains":
+                         "includeDomains and excludeDomains are mutually "
+                         "exclusive"},
+            )
+        q = query.strip()
+        for d in include_domains[:5]:
+            q += f" site:{d.strip()}"
+        for d in exclude_domains[:5]:
+            q += f" -site:{d.strip()}"
+
+        # scrapeOptions(v2 顶层 / v1 searchOptions.scrapeOptions)
+        scrape_options = body.get("scrapeOptions")
+        if not isinstance(scrape_options, dict):
+            legacy = body.get("searchOptions")
+            if isinstance(legacy, dict):
+                scrape_options = legacy.get("scrapeOptions")
+            if not isinstance(scrape_options, dict):
+                scrape_options = None
+
+        results = scrape_bing(q, limit)
+        log.info("Firecrawl v%d search: '%s' -> %d results",
+                 version, q, len(results))
+
+        if scrape_options is not None:
+            formats, warn1 = _fc_parse_formats(
+                scrape_options.get("formats"),
+            )
+            warnings.extend(warn1)
+            only_main = scrape_options.get("onlyMainContent", True)
+            if not isinstance(only_main, bool):
+                only_main = True
+            data: list[dict] = []
+            scrape_budget = min(len(results), _FC_SEARCH_SCRAPE_MAX)
+            if len(results) > scrape_budget:
+                warnings.append(
+                    f"scraped only the first {scrape_budget} results "
+                    f"on this self-hosted backend",
+                )
+            for i, r in enumerate(results):
+                item = {
+                    "title": r.get("title") or "",
+                    "description": r.get("snippet") or "",
+                    "url": r.get("link") or "",
+                }
+                if i < scrape_budget and item["url"]:
+                    preq = scrape_page(item["url"], timeout=_FC_SCRAPE_TIMEOUT)
+                    if preq.result and not preq.error:
+                        doc = _fc_document(
+                            preq.result, formats, only_main,
+                            scrape_options.get("includeTags") or [],
+                            scrape_options.get("excludeTags") or [],
+                        )
+                        item.update(
+                            {k: v for k, v in doc.items()
+                             if k != "metadata"},
+                        )
+                        item["metadata"] = doc["metadata"]
+                if "markdown" not in item:
+                    item["markdown"] = (
+                        f"[{item['title']}]({item['url']})\n\n"
+                        f"{item['description']}"
+                    )
+                    item["metadata"] = {
+                        "title": item["title"],
+                        "description": item["description"],
+                        "url": item["url"],
+                        "sourceURL": item["url"],
+                        "statusCode": 200,
+                        "error": None,
+                    }
+                data.append(item)
+            payload = {"success": True, "data": data}
+        elif version >= 2:
+            web = [
+                {
+                    "url": r.get("link") or "",
+                    "title": r.get("title") or "",
+                    "description": r.get("snippet") or "",
+                    "position": i,
+                }
+                for i, r in enumerate(results, 1)
+            ]
+            payload = {"success": True, "data": {"web": web}}
+        else:
+            data = [
+                {
+                    "title": r.get("title") or "",
+                    "description": r.get("snippet") or "",
+                    "url": r.get("link") or "",
+                    "markdown": (
+                        f"[{r.get('title') or ''}]({r.get('link') or ''})"
+                        f"\n\n{r.get('snippet') or ''}"
+                    ),
+                    "metadata": {
+                        "title": r.get("title") or "",
+                        "description": r.get("snippet") or "",
+                        "url": r.get("link") or "",
+                        "sourceURL": r.get("link") or "",
+                        "statusCode": 200,
+                        "error": None,
+                    },
+                }
+                for r in results
+            ]
+            payload = {"success": True, "data": data}
+        if warnings:
+            payload["warning"] = "; ".join(warnings)
+        self._send_json(payload)
+
+    def _fc_batch_scrape(self, version: int):
+        """POST /v1|v2/batch/scrape:批量抓取给定 URL 列表(异步 job)。"""
+        body = self._fc_read_body()
+        if body is None:
+            return
+        urls = body.get("urls")
+        if not isinstance(urls, list) or not urls:
+            return self._fc_error(
+                400, "Bad Request: urls must be a non-empty array",
+            )
+        cleaned = []
+        dropped = 0
+        for u in urls:
+            if not isinstance(u, str) or not u.strip():
+                dropped += 1
+                continue
+            parsed = urlparse(u.strip())
+            if (parsed.scheme not in ("http", "https")
+                    or not parsed.hostname):
+                dropped += 1
+                continue
+            cleaned.append(u.strip())
+        if not cleaned:
+            return self._fc_error(
+                400, "Bad Request: no valid http(s) URLs given",
+            )
+        warnings = [f"{dropped} invalid URLs ignored"] if dropped else []
+        if len(cleaned) > _FC_MAX_CRAWL_PAGES:
+            warnings.append(
+                f"urls capped at {_FC_MAX_CRAWL_PAGES} "
+                f"on this self-hosted backend",
+            )
+            cleaned = cleaned[:_FC_MAX_CRAWL_PAGES]
+        options = body.get("options")
+        if not isinstance(options, dict):
+            options = body
+        formats, warn1 = _fc_parse_formats(options.get("formats"))
+        warnings.extend(warn1)
+        only_main = options.get("onlyMainContent", True)
+        if not isinstance(only_main, bool):
+            only_main = True
+        job = _start_crawl_job(
+            cleaned, discovery=False, limit=len(cleaned),
+            formats=formats, only_main=only_main,
+            include_tags=options.get("includeTags") or [],
+            exclude_tags=options.get("excludeTags") or [],
+            wait_for=_clamp_int(options.get("waitFor", 0), 0, 5000, 0),
+        )
+        payload = {
+            "success": True,
+            "id": job.id,
+            "url": f"/v{version}/batch/scrape/{job.id}",
+        }
+        if warnings:
+            payload["warning"] = "; ".join(warnings)
+        self._send_json(payload)
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        path = path.rstrip("/") or "/"
+        if path == "/health":
+            self._send_json({"status": "ok"})
+            return
+        if not self._check_auth():
+            return
+        # Firecrawl 兼容:任务状态/错误查询
+        m = re.fullmatch(r"/v([12])/crawl/errors/([^/]+)", path)
+        if m:
+            return self._fc_crawl_errors(int(m.group(1)), m.group(2))
+        m = re.fullmatch(r"/v([12])/crawl/([^/]+)", path)
+        if m:
+            return self._fc_crawl_status(int(m.group(1)), m.group(2), query)
+        m = re.fullmatch(r"/v([12])/batch/scrape/([^/]+)", path)
+        if m:
+            return self._fc_crawl_status(
+                int(m.group(1)), m.group(2), query, batch=True,
+            )
+        self._send_json({"error": "not found"}, 404)
+
+    def do_DELETE(self):
+        path, _, _query = self.path.partition("?")
+        path = path.rstrip("/")
+        if not self._check_auth():
+            return
+        # Firecrawl v2 风格:DELETE /v2/crawl/{id} 取消任务
+        m = re.fullmatch(r"/v([12])/crawl/([^/]+)", path)
+        if m:
+            return self._fc_crawl_cancel(int(m.group(1)), m.group(2))
+        self._send_json({"error": "not found"}, 404)
 
     def do_POST(self):
+        path, _, _query = self.path.partition("?")
+        path = path.rstrip("/") or "/"
         if not self._check_auth():
             return
 
-        if self.path in ("/mcp", "/mcp/"):
+        if path in ("/mcp", "/mcp/"):
             self._handle_mcp()
             return
 
-        if self.path != "/search":
+        # Firecrawl 兼容端点(v1 + v2 双协议)
+        fc_routes = {
+            "/v1/scrape": (self._fc_scrape, 1),
+            "/v2/scrape": (self._fc_scrape, 2),
+            "/v1/crawl": (self._fc_crawl, 1),
+            "/v2/crawl": (self._fc_crawl, 2),
+            "/v1/map": (self._fc_map, 1),
+            "/v2/map": (self._fc_map, 2),
+            "/v1/search": (self._fc_search, 1),
+            "/v2/search": (self._fc_search, 2),
+            "/v1/batch/scrape": (self._fc_batch_scrape, 1),
+            "/v2/batch/scrape": (self._fc_batch_scrape, 2),
+        }
+        if path in fc_routes:
+            fn, ver = fc_routes[path]
+            return fn(ver)
+        m = re.fullmatch(r"/v([12])/crawl/([^/]+)/cancel", path)
+        if m:
+            return self._fc_crawl_cancel(int(m.group(1)), m.group(2))
+
+        if path != "/search":
             self._send_json({"error": "not found"}, 404)
             return
 
@@ -839,7 +2157,8 @@ def main():
 
     engine = BingEngine(profile)  # noqa: F841
 
-    server = HTTPServer((args.host, args.port), SearchHandler)
+    server = ThreadingHTTPServer((args.host, args.port), SearchHandler)
+    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     log.info("Listening on http://%s:%d", args.host, args.port)
@@ -849,6 +2168,10 @@ def main():
         {"1": "intl", "0": "local"}.get(BING_ENSEARCH, "auto"),
         SEARCH_INTERVAL,
         "enabled" if API_KEY else "disabled",
+    )
+    log.info(
+        "  endpoints: /search /health /mcp "
+        "+ Firecrawl-compatible /v1|v2/scrape crawl map search batch/scrape",
     )
 
     try:
