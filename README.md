@@ -183,6 +183,7 @@ Besides the legacy `/search` list and the Firecrawl layer, the service can rende
 | Endpoint | Method | Response shape |
 |---|---|---|
 | `/searxng`, `/searxng/search` | POST / GET | [SearXNG](https://docs.searxng.org/) web JSON: `{query, number_of_results, results:[{title,url,content,engine,score,category,position,...}]}` |
+| `/search` | GET | Standard SearXNG drop-in: same web JSON as `/searxng/search` (e.g. `GET /search?q=...&format=json`). `POST /search` keeps the legacy list format. |
 | `/bing`, `/bing/search` | POST / GET | Bing Web Search API v7 style: `{_type:"SearchResponse", queryContext, webPages:{value:[{name,url,displayUrl,snippet,position,...}]}}` |
 
 Query parameters (GET): `q` / `query`, `count` / `limit` (1–30, default 5).

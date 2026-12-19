@@ -2080,6 +2080,11 @@ class SearchHandler(BaseHTTPRequestHandler):
         if path in ("/bing/search", "/bing"):
             q, c = self._qs_query_count(query)
             return self._handle_format("bing", q, c)
+        # 标准 SearXNG 客户端约定:GET /search?q=...&format=json
+        # 返回 SearXNG web JSON(与 /searxng/search 同构),兼容不带路径前缀的接入。
+        if path == "/search":
+            q, c = self._qs_query_count(query)
+            return self._handle_format("searxng", q, c)
         self._send_json({"error": "not found"}, 404)
 
     def do_DELETE(self):
