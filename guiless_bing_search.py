@@ -81,6 +81,10 @@ BING_BASE_URL = os.environ.get(
 ).rstrip("/")
 BING_U_COOKIE = os.environ.get("BING_U_COOKIE", "")
 BING_EXTRA_COOKIES = os.environ.get("BING_EXTRA_COOKIES", "")
+# 浏览器导出的 Cookie:可内联 JSON 数组(Cookie-Editor / 浏览器导出格式),
+# 或通过文件路径从磁盘读取。二者均会被解析成 {name: value} 后合并注入。
+BING_COOKIE_JSON = os.environ.get("BING_COOKIE_JSON", "")
+BING_COOKIE_FILE = os.environ.get("BING_COOKIE_FILE", "")
 USER_AGENT = os.environ.get("USER_AGENT", "")
 API_KEY = os.environ.get("API_KEY", "")
 
@@ -1384,6 +1388,89 @@ class SearchHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "invalid JSON"}, 400)
             return None
 
+    # ---- 第三方搜索引擎兼容格式(SearXNG / Bing Web Search API) ----
+
+    @staticmethod
+    def _qs_query_count(query: str) -> tuple[str, int]:
+        """Parse ``q``/``query`` and ``count``/``limit`` from a query string."""
+        qs = parse_qs(query)
+        q = (qs.get("q") or qs.get("query") or [""])[0]
+        c = _clamp_int(
+            (qs.get("count") or qs.get("limit") or ["5"])[0], 1, 30, 5,
+        )
+        return q.strip(), c
+
+    @staticmethod
+    def _to_searxng(results: list[dict], query: str) -> dict:
+        """Map internal results to the SearXNG web JSON schema."""
+        n = len(results)
+        items: list[dict] = []
+        for i, r in enumerate(results):
+            url = r.get("link") or r.get("url") or ""
+            items.append({
+                "title": r.get("title") or "",
+                "url": url,
+                "content": r.get("snippet") or "",
+                "engine": "bing",
+                "score": round((n - i) / n, 4) if n else 0.0,
+                "category": "general",
+                "position": i + 1,
+                "thumbnail": "",
+                "img_src": "",
+            })
+        return {
+            "query": query,
+            "number_of_results": n,
+            "results": items,
+            "answers": [],
+            "corrections": [],
+            "infoboxes": [],
+            "suggestions": [],
+            "unresponsive_engines": [],
+        }
+
+    @staticmethod
+    def _to_bing_api(results: list[dict], query: str) -> dict:
+        """Map internal results to the Bing Web Search API v7 response shape."""
+        values: list[dict] = []
+        for i, r in enumerate(results):
+            url = r.get("link") or r.get("url") or ""
+            values.append({
+                "id": f"https://www.bing.com/search?q={quote_plus(query)}"
+                f"#result{i + 1}",
+                "name": r.get("title") or "",
+                "url": url,
+                "displayUrl": url,
+                "snippet": r.get("snippet") or "",
+                "position": i + 1,
+            })
+        return {
+            "_type": "SearchResponse",
+            "queryContext": {"originalQuery": query},
+            "webPages": {
+                "webSearchUrl": (
+                    f"{BING_BASE_URL}/search?q={quote_plus(query)}"
+                ),
+                "totalEstimatedMatches": len(results),
+                "value": values,
+            },
+        }
+
+    def _handle_format(self, fmt: str, query: str, count: int) -> None:
+        """Run a Bing search and render it in the requested compatible format."""
+        query = query.strip()
+        if not query:
+            self._send_json({"error": "query is required"}, 400)
+            return
+        count = _clamp_int(count, 1, 30, 5)
+        results = scrape_bing(query, count)
+        log.info("Format=%s search: '%s' -> %d results",
+                 fmt, query, len(results))
+        if fmt == "searxng":
+            self._send_json(self._to_searxng(results, query))
+        else:
+            self._send_json(self._to_bing_api(results, query))
+
     @staticmethod
     def _mcp_tools() -> list[dict]:
         return [
@@ -1986,6 +2073,13 @@ class SearchHandler(BaseHTTPRequestHandler):
             return self._fc_crawl_status(
                 int(m.group(1)), m.group(2), query, batch=True,
             )
+        # SearXNG / Bing API 兼容:GET 风格查询
+        if path in ("/searxng/search", "/searxng"):
+            q, c = self._qs_query_count(query)
+            return self._handle_format("searxng", q, c)
+        if path in ("/bing/search", "/bing"):
+            q, c = self._qs_query_count(query)
+            return self._handle_format("bing", q, c)
         self._send_json({"error": "not found"}, 404)
 
     def do_DELETE(self):
@@ -2029,6 +2123,22 @@ class SearchHandler(BaseHTTPRequestHandler):
         if m:
             return self._fc_crawl_cancel(int(m.group(1)), m.group(2))
 
+        # SearXNG / Bing API 兼容:POST 风格查询
+        if path in ("/searxng", "/searxng/"):
+            body = self._read_json_body()
+            if body is None:
+                return
+            q = str(body.get("query") or body.get("q") or "").strip()
+            c = _clamp_int(body.get("count", body.get("limit", 5)), 1, 30, 5)
+            return self._handle_format("searxng", q, c)
+        if path in ("/bing", "/bing/"):
+            body = self._read_json_body()
+            if body is None:
+                return
+            q = str(body.get("query") or body.get("q") or "").strip()
+            c = _clamp_int(body.get("count", body.get("limit", 5)), 1, 30, 5)
+            return self._handle_format("bing", q, c)
+
         if path != "/search":
             self._send_json({"error": "not found"}, 404)
             return
@@ -2051,11 +2161,62 @@ class SearchHandler(BaseHTTPRequestHandler):
         self._send_json(results)
 
 
-def _inject_cookies(profile: QWebEngineProfile) -> None:
-    """Inject BING_U_COOKIE / BING_EXTRA_COOKIES into the cookie store."""
+def _cookie_payload_to_dict(payload) -> dict[str, str]:
+    """Convert a cookie payload to a ``{name: value}`` dict.
+
+    Accepts either a JSON list of ``{name, value, domain, ...}`` entries (the
+    usual Cookie-Editor / browser export) or a plain ``{name: value}`` dict.
+    Entries whose domain does not reference ``bing`` are skipped.
+    """
+    out: dict[str, str] = {}
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            if k and v is not None:
+                out[str(k)] = str(v)
+        return out
+    if isinstance(payload, list):
+        for entry in payload:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            value = entry.get("value")
+            domain = str(entry.get("domain", ""))
+            if not name or value is None:
+                continue
+            if domain and "bing" not in domain:
+                continue
+            out[str(name)] = str(value)
+    return out
+
+
+def _load_exported_cookies() -> dict[str, str]:
+    """Load cookies from BING_COOKIE_FILE / BING_COOKIE_JSON (array or dict)."""
     cookies: dict[str, str] = {}
-    if BING_U_COOKIE:
-        cookies["_U"] = BING_U_COOKIE
+    raw = ""
+    if BING_COOKIE_FILE:
+        try:
+            with open(BING_COOKIE_FILE, "r", encoding="utf-8") as f:
+                raw = f.read()
+        except OSError as exc:
+            log.warning("BING_COOKIE_FILE unreadable: %s", exc)
+            raw = ""
+    if BING_COOKIE_JSON:
+        raw = BING_COOKIE_JSON
+    if not raw.strip():
+        return cookies
+    try:
+        payload = json.loads(raw)
+        cookies.update(_cookie_payload_to_dict(payload))
+    except json.JSONDecodeError:
+        log.warning("BING_COOKIE_JSON/FILE is not valid JSON, ignored")
+    return cookies
+
+
+def _inject_cookies(profile: QWebEngineProfile) -> None:
+    """Inject BING_U_COOKIE / BING_EXTRA_COOKIES / exported cookies."""
+    cookies: dict[str, str] = {}
+    # 浏览器导出的整包 Cookie(数组或字典),先并入;显式变量随后覆盖。
+    cookies.update(_load_exported_cookies())
     if BING_EXTRA_COOKIES:
         try:
             extra = json.loads(BING_EXTRA_COOKIES)
@@ -2063,6 +2224,8 @@ def _inject_cookies(profile: QWebEngineProfile) -> None:
                 cookies.update(extra)
         except json.JSONDecodeError:
             log.warning("BING_EXTRA_COOKIES is not valid JSON, ignored")
+    if BING_U_COOKIE:
+        cookies["_U"] = BING_U_COOKIE
 
     store = profile.cookieStore()
     for name, value in cookies.items():
@@ -2170,7 +2333,7 @@ def main():
         "enabled" if API_KEY else "disabled",
     )
     log.info(
-        "  endpoints: /search /health /mcp "
+        "  endpoints: /search /health /mcp /searxng /bing "
         "+ Firecrawl-compatible /v1|v2/scrape crawl map search batch/scrape",
     )
 

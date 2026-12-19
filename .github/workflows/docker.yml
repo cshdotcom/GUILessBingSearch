@@ -70,6 +70,33 @@ jobs:
             echo 'v2/scrape error shape mismatch (BLOCKING)'; exit 1
           fi
 
+          echo '--- SearXNG / Bing API deterministic validation errors (no network) ---'
+          CODE=$(curl -s -o /tmp/sx.json -w '%{http_code}' -X POST http://127.0.0.1:8765/searxng \
+            -H 'Content-Type: application/json' -d '{}')
+          echo "POST /searxng HTTP $CODE / $(cat /tmp/sx.json)"
+          if [ "$CODE" = "400" ] && grep -q 'query is required' /tmp/sx.json; then
+            echo '/searxng 400: OK'
+          else
+            echo '/searxng error shape mismatch (BLOCKING)'; exit 1
+          fi
+
+          CODE=$(curl -s -o /tmp/ba.json -w '%{http_code}' -X POST http://127.0.0.1:8765/bing \
+            -H 'Content-Type: application/json' -d '{}')
+          echo "POST /bing HTTP $CODE / $(cat /tmp/ba.json)"
+          if [ "$CODE" = "400" ] && grep -q 'query is required' /tmp/ba.json; then
+            echo '/bing 400: OK'
+          else
+            echo '/bing error shape mismatch (BLOCKING)'; exit 1
+          fi
+
+          CODE=$(curl -s -o /tmp/sxg.json -w '%{http_code}' "http://127.0.0.1:8765/searxng/search")
+          echo "GET /searxng/search HTTP $CODE / $(cat /tmp/sxg.json)"
+          if [ "$CODE" = "400" ]; then
+            echo '/searxng/search GET 400: OK'
+          else
+            echo '/searxng/search GET mismatch (BLOCKING)'; exit 1
+          fi
+
           echo '--- v1/scrape live (network dependent, NON-BLOCKING) ---'
           RES=$(curl -s -m 90 -X POST http://127.0.0.1:8765/v1/scrape \
             -H 'Content-Type: application/json' \

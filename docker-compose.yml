@@ -26,6 +26,8 @@ services:
       # - BING_BASE_URL=https://cn.bing.com       # 大陆网络若被重定向到 cn,显式固定之
       # - BING_ENSEARCH=1                         # 1=强制国际版 0=强制国内版(仅 cn 域名时有效)
       # - BING_U_COOKIE=xxx                       # 已知良好 _U Cookie(排障用,见上游 README)
+      # - BING_COOKIE_FILE=/data/cookies.json     # 浏览器导出的 Cookie JSON 文件(数组/字典)
+      # - BING_COOKIE_JSON='[{"name":"_U",...}]'  # 内联浏览器导出 Cookie(与 FILE 二选一)
     volumes:
       - ./data:/data            # 浏览器 profile 持久化(保留 Cookie 会话,提升翻页可靠性)
     # QtWebEngine 渲染进程共享内存;低内存机器崩溃时可启用

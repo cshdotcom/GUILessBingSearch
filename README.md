@@ -95,7 +95,9 @@ Note: `count` up to 30 is fully honored — requests larger than one page of res
 | `USER_AGENT` | (auto) | Custom User-Agent |
 | `SEARCH_INTERVAL` | `1` | Minimum seconds between searches; random jitter of 0-50% is added automatically to avoid causing concentrated access pressure on the server |
 | `BING_U_COOKIE` | (empty) | See [Cookie Troubleshooting](#cookie-troubleshooting) |
-| `BING_EXTRA_COOKIES` | (empty) | Extra cookies as JSON, e.g. `{"MUID":"..."}` |
+| `BING_EXTRA_COOKIES` | (empty) | Extra cookies as JSON object, e.g. `{"MUID":"..."}` |
+| `BING_COOKIE_JSON` | (empty) | Browser-exported cookies as an inline JSON array (`[{name,value,domain,...}]`) or object; entries not referencing `bing` are skipped |
+| `BING_COOKIE_FILE` | (empty) | Path to a browser-exported cookie JSON file (same array/object format as `BING_COOKIE_JSON`) |
 | `API_KEY` | (empty) | API key for `Bearer` token auth; if empty, no auth required |
 
 ## Command-Line Options
@@ -119,6 +121,7 @@ If you experience this problem, try one of the following:
 1. **Delete the profile directory** to start with a clean state.
 2. **Set `BING_BASE_URL=https://cn.bing.com`** if your network reliably lands on the mainland endpoint and you want deterministic behavior.
 3. **Set `BING_U_COOKIE`** or `BING_EXTRA_COOKIES` to supply known-good cookie values that resolve the redirect issue.
+4. **Import a whole browser export**: dump your bing.com cookies from a Cookie-Editor / browser export into `BING_COOKIE_JSON` (inline JSON) or `BING_COOKIE_FILE` (file path). The service converts the array to a `{name: value}` map and merges it; explicit `BING_U_COOKIE` / `BING_EXTRA_COOKIES` take precedence.
 
 If your network can reach `bing.com` without issues, you do not need to
 set any cookie variables.
@@ -172,6 +175,35 @@ curl -s -X POST http://localhost:8765/v2/search \
 Auth reuses `API_KEY` (`Authorization: Bearer <KEY>`); when `API_KEY` is unset the endpoints are keyless, like Firecrawl's free mode. Error bodies follow the Firecrawl shape (`{"success": false, "error": "..."}`).
 
 Full protocol details, client integration recipes and known behavioral differences: [docs/FIRECRAWL.zh-CN.md](docs/FIRECRAWL.zh-CN.md) (Chinese).
+
+## SearXNG / Bing Web Search API Compatibility
+
+Besides the legacy `/search` list and the Firecrawl layer, the service can render the same Bing results in two other common search-engine response shapes:
+
+| Endpoint | Method | Response shape |
+|---|---|---|
+| `/searxng`, `/searxng/search` | POST / GET | [SearXNG](https://docs.searxng.org/) web JSON: `{query, number_of_results, results:[{title,url,content,engine,score,category,position,...}]}` |
+| `/bing`, `/bing/search` | POST / GET | Bing Web Search API v7 style: `{_type:"SearchResponse", queryContext, webPages:{value:[{name,url,displayUrl,snippet,position,...}]}}` |
+
+Query parameters (GET): `q` / `query`, `count` / `limit` (1–30, default 5).
+POST body: `{"query": "...", "count": 5}` (or `q` / `limit`).
+
+```bash
+# SearXNG JSON (GET)
+curl -s "http://localhost:8765/searxng/search?q=Python+tutorial&count=5"
+
+# SearXNG JSON (POST)
+curl -s -X POST http://localhost:8765/searxng \
+    -H "Content-Type: application/json" \
+    -d '{"query": "Python tutorial", "count": 5}'
+
+# Bing Web Search API v7 style (POST)
+curl -s -X POST http://localhost:8765/bing \
+    -H "Content-Type: application/json" \
+    -d '{"query": "Python tutorial", "count": 5}'
+```
+
+These endpoints reuse the same `API_KEY` Bearer auth as the rest of the service.
 
 ## OpenWebUI Integration
 
