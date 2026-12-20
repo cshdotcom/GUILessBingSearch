@@ -29,6 +29,11 @@ curl http://127.0.0.1:8765/health
 curl -s -X POST http://127.0.0.1:8765/search \
   -H "Content-Type: application/json" \
   -d '{"query": "云计算", "count": 5}'
+
+# 垂直域:images / videos / news / all;count 最大 100,超出单页自动翻页聚合
+curl -s -X POST http://127.0.0.1:8765/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "赤熊猫", "type": "images", "count": 20}'
 ```
 
 **务必挂载 `-v $PWD/data:/data`**:浏览器 profile(Cookie、本地存储)存放在容器内 `/data`,持久会话能显著提升深翻页可靠性;删除 `data/` 目录即重置会话。

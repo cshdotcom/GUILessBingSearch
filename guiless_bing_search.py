@@ -185,28 +185,56 @@ _EXTRACT_JS_IMAGES = """\
 _EXTRACT_JS_VIDEOS = """\
 (function() {
     var results = [], seen = {};
-    document.querySelectorAll('a.mc_vtvc_link, div.dg_u a[href]').forEach(function(a) {
-        var href = a.href || '';
-        if (!href || href.indexOf('http') !== 0 || seen[href]) return;
-        var box = a.closest('div.dg_u, div.mc_vtvc, li') || a;
-        var tEl = box.querySelector('.mc_vtvc_title, .mc_vtvc_titlePoster, h3, .title');
-        var imgEl = box.querySelector('img');
-        var durEl = box.querySelector('.mc_vtvc_ban_meta, .mc_vtvc_length, .length');
-        var chEl = box.querySelector('.mc_vtvc_channelName, .mc_vtvc_provider, .channel');
-        var title = tEl ? (tEl.textContent || '').trim()
-                        : (a.getAttribute('title') || '').trim();
-        var thumb = imgEl ? (imgEl.src || imgEl.getAttribute('data-src') || '') : '';
-        if (!title && !thumb) return;
+    function pushVideo(href, title, channel, duration, thumb) {
+        if (!href || seen[href]) return;
+        if (!title && !thumb && !duration) return;
         seen[href] = 1;
         results.push({
             link: href,
-            title: title,
-            snippet: chEl ? (chEl.textContent || '').trim() : '',
-            thumbnail: thumb,
-            duration: durEl ? (durEl.textContent || '').trim() : '',
+            title: (title || '').trim(),
+            snippet: (channel || '').trim(),
+            thumbnail: thumb || '',
+            duration: (duration || '').trim(),
             media: 'video'
         });
+    }
+    // 主路径:新版布局卡片 div.mc_vtvc,mmeta 属性带结构化 JSON。
+    document.querySelectorAll('div.mc_vtvc').forEach(function(box) {
+        var m = null;
+        var raw = box.getAttribute('mmeta');
+        if (raw) { try { m = JSON.parse(raw); } catch (e) { m = null; } }
+        var link = box.querySelector('a.mc_vtvc_link');
+        var href = (link && link.href) || (m && (m.murl || m.pgurl)) || '';
+        var tEl = box.querySelector('.mc_vtvc_title');
+        var title = tEl ? (tEl.getAttribute('title') || tEl.textContent) : '';
+        var chEl = box.querySelector('.mc_vtvc_meta_row_channel');
+        var durEl = box.querySelector('.mc_bc_rc.items, .mc_bc_rc, .mc_vtvc_length');
+        var imgEl = box.querySelector('img.rms_img, img.mimg, img');
+        var thumb = (m && m.turl) ||
+                    (imgEl && (imgEl.src || imgEl.getAttribute('data-src-hq'))) || '';
+        pushVideo(href, title,
+                  chEl ? chEl.textContent : '',
+                  durEl ? durEl.textContent : '',
+                  thumb);
     });
+    // 兜底:旧版/其它布局下的独立视频链接。
+    if (!results.length) {
+        document.querySelectorAll('a.mc_vtvc_link, div.dg_u a[href]').forEach(function(a) {
+            var href = a.href || '';
+            if (!href || href.indexOf('http') !== 0) return;
+            var box = a.closest('div.dg_u, div.mc_vtvc, li') || a;
+            var tEl = box.querySelector('.mc_vtvc_title, h3, .title');
+            var chEl = box.querySelector('.mc_vtvc_meta_row_channel, .channel');
+            var durEl = box.querySelector('.mc_bc_rc.items, .mc_vtvc_length, .length');
+            var imgEl = box.querySelector('img');
+            var title = tEl ? tEl.textContent :
+                        (a.getAttribute('title') || '');
+            pushVideo(href, title,
+                      chEl ? chEl.textContent : '',
+                      durEl ? durEl.textContent : '',
+                      imgEl ? (imgEl.src || imgEl.getAttribute('data-src')) : '');
+        });
+    }
     var next = null;
     var sels = ['a.sb_pagN', 'a[title="下一页"]', 'a[title="Next page"]',
                 'a[aria-label="Next page"]'];
@@ -218,23 +246,29 @@ _EXTRACT_JS_VIDEOS = """\
 })()
 """
 
-_EXTRACT_JS_NEWS = """\
+_EXTRACT_JS_NEWS = r"""\
 (function() {
     var results = [], seen = {};
     var cards = document.querySelectorAll(
-        'div.news-card, div.newsitem, li.newsitem, div.news-card-content'
+        'div.news-card, div.newsitem, li.newsitem, div.news-card-content, '
+        + 'div.card_body, li.item, div.item'
     );
     cards.forEach(function(c) {
-        var a = c.querySelector('a.title, a[class*="title"], h2 a, a[href]');
+        var a = c.querySelector('a.title, a[class*="title"], h2 a, h3 a, a[href]');
         if (!a || !a.href || seen[a.href]) return;
-        var tEl = c.querySelector('.title, h2, [class*="title"]');
-        var srcEl = c.querySelector('.source, .provider, [class*="source"]');
-        var ageEl = c.querySelector('.age, .time, [class*="age"]');
-        var snEl = c.querySelector('.snippet, [class*="snippet"], p');
+        // 排除顶部导航/菜单链接:新闻卡片链接通常指向新闻详情域。
+        if (!/\/news\/|msn\.com|bing\.com\/news/i.test(a.href) &&
+            !c.querySelector('.title, h2, h3')) return;
+        var tEl = c.querySelector('.title, h2, h3, [class*="title"], strong');
+        var srcEl = c.querySelector('.source, .provider, [class*="source"], [class*="provider"]');
+        var ageEl = c.querySelector('.age, .time, [class*="age"], [class*="time"], [class*="date"]');
+        var snEl = c.querySelector('.snippet, [class*="snippet"], p, .desc');
+        var title = (tEl ? tEl.textContent : (a.textContent || '')).trim();
+        if (!title) return;
         seen[a.href] = 1;
         results.push({
             link: a.href,
-            title: (tEl ? tEl.textContent : (a.textContent || '')).trim(),
+            title: title,
             snippet: (snEl ? snEl.textContent : '').trim(),
             source: (srcEl ? srcEl.textContent : '').trim(),
             date: (ageEl ? ageEl.textContent : '').trim(),
@@ -242,7 +276,7 @@ _EXTRACT_JS_NEWS = """\
         });
     });
     if (!results.length) {
-        document.querySelectorAll('a[href*="/news/"]').forEach(function(a) {
+        document.querySelectorAll('a[href*="/news/"], a[href*="msn.com"]').forEach(function(a) {
             var t = (a.textContent || '').trim();
             if (!t || seen[a.href]) return;
             seen[a.href] = 1;
@@ -608,6 +642,10 @@ class BingEngine(QObject):
         if not url:
             q = quote_plus(req.query)
             ensearch_param, form_code, _mode = _resolve_ensearch()
+            if getattr(req, "stype", "web") != "web":
+                # 垂直域强制国际模式:cn.bing.com 的图片/视频/新闻网格对
+                # 中文查询不渲染首屏卡片,带 ensearch=1 走国际版布局。
+                ensearch_param = "1"
             params = [f"q={q}", f"form={form_code}"]
             if ensearch_param:
                 params.append(f"ensearch={ensearch_param}")
@@ -660,11 +698,17 @@ class BingEngine(QObject):
     _PROBE_SELECTORS = {
         "web": "li.b_algo",
         "images": "a.iusc, img.mimg, div.imgpt img",
-        "videos": "a.mc_vtvc_link, div.dg_u a",
-        "news": "div.news-card, div.newsitem, li.newsitem, a[href*='/news/']",
+        "videos": "div.mc_vtvc, a.mc_vtvc_link",
+        "news": "div.news-card, div.newsitem, li.newsitem, div.card_body, div.item",
     }
-    _MAX_POLLS = 10
+    # 垂直域网格异步加载慢,轮询上限比 web 宽松(每轮 200ms)。
+    _MAX_POLLS_WEB = 10
+    _MAX_POLLS_VERT = 22
     _POLL_MS = 200
+
+    def _max_polls(self) -> int:
+        stype = getattr(self._current, "stype", "web")
+        return self._MAX_POLLS_WEB if stype == "web" else self._MAX_POLLS_VERT
 
     def _probe_js(self) -> str:
         stype = getattr(self._current, "stype", "web")
@@ -679,7 +723,7 @@ class BingEngine(QObject):
         n = int(n) if n else 0
         if n > 0:
             self._extract()
-        elif self._poll_count < self._MAX_POLLS:
+        elif self._poll_count < self._max_polls():
             QTimer.singleShot(self._POLL_MS, self._probe)
         else:
             log.warning("No results after %d polls, extracting anyway",
