@@ -135,6 +135,141 @@ _EXTRACT_JS = """\
 })()
 """
 
+# ── 垂直域提取脚本 ────────────────────────────────────────────
+# Bing 四个垂直域的 DOM 结构完全不同,分别提取;同一份脚本内带兜底
+# 选择器,上游改版时尽量仍能取到结果而不是空列表。
+_EXTRACT_JS_IMAGES = """\
+(function() {
+    var results = [];
+    document.querySelectorAll('a.iusc').forEach(function(a) {
+        var raw = a.getAttribute('m');
+        if (!raw) return;
+        var m = null;
+        try { m = JSON.parse(raw); } catch (e) { return; }
+        if (!m || (!m.murl && !m.purl)) return;
+        results.push({
+            link: m.purl || m.murl,
+            title: (m.t || '').trim(),
+            snippet: (m.desc || '').trim(),
+            image: m.murl || '',
+            thumbnail: m.turl || '',
+            media: 'image'
+        });
+    });
+    if (!results.length) {
+        document.querySelectorAll('img.mimg, div.imgpt img').forEach(function(img) {
+            var a = img.closest('a');
+            var src = img.src || img.getAttribute('data-src') || '';
+            if (!src) return;
+            results.push({
+                link: (a && a.href) || src,
+                title: (img.alt || '').trim(),
+                snippet: '',
+                image: src,
+                thumbnail: src,
+                media: 'image'
+            });
+        });
+    }
+    var next = null;
+    var sels = ['a.sb_pagN', 'a[title="下一页"]', 'a[title="Next page"]',
+                'a[aria-label="Next page"]'];
+    for (var i = 0; i < sels.length && !next; i++) {
+        var el = document.querySelector(sels[i]);
+        if (el && el.href && el.href.indexOf('first=') >= 0) next = el.href;
+    }
+    return JSON.stringify({results: results, next: next});
+})()
+"""
+
+_EXTRACT_JS_VIDEOS = """\
+(function() {
+    var results = [], seen = {};
+    document.querySelectorAll('a.mc_vtvc_link, div.dg_u a[href]').forEach(function(a) {
+        var href = a.href || '';
+        if (!href || href.indexOf('http') !== 0 || seen[href]) return;
+        var box = a.closest('div.dg_u, div.mc_vtvc, li') || a;
+        var tEl = box.querySelector('.mc_vtvc_title, .mc_vtvc_titlePoster, h3, .title');
+        var imgEl = box.querySelector('img');
+        var durEl = box.querySelector('.mc_vtvc_ban_meta, .mc_vtvc_length, .length');
+        var chEl = box.querySelector('.mc_vtvc_channelName, .mc_vtvc_provider, .channel');
+        var title = tEl ? (tEl.textContent || '').trim()
+                        : (a.getAttribute('title') || '').trim();
+        var thumb = imgEl ? (imgEl.src || imgEl.getAttribute('data-src') || '') : '';
+        if (!title && !thumb) return;
+        seen[href] = 1;
+        results.push({
+            link: href,
+            title: title,
+            snippet: chEl ? (chEl.textContent || '').trim() : '',
+            thumbnail: thumb,
+            duration: durEl ? (durEl.textContent || '').trim() : '',
+            media: 'video'
+        });
+    });
+    var next = null;
+    var sels = ['a.sb_pagN', 'a[title="下一页"]', 'a[title="Next page"]',
+                'a[aria-label="Next page"]'];
+    for (var i = 0; i < sels.length && !next; i++) {
+        var el = document.querySelector(sels[i]);
+        if (el && el.href && el.href.indexOf('first=') >= 0) next = el.href;
+    }
+    return JSON.stringify({results: results, next: next});
+})()
+"""
+
+_EXTRACT_JS_NEWS = """\
+(function() {
+    var results = [], seen = {};
+    var cards = document.querySelectorAll(
+        'div.news-card, div.newsitem, li.newsitem, div.news-card-content'
+    );
+    cards.forEach(function(c) {
+        var a = c.querySelector('a.title, a[class*="title"], h2 a, a[href]');
+        if (!a || !a.href || seen[a.href]) return;
+        var tEl = c.querySelector('.title, h2, [class*="title"]');
+        var srcEl = c.querySelector('.source, .provider, [class*="source"]');
+        var ageEl = c.querySelector('.age, .time, [class*="age"]');
+        var snEl = c.querySelector('.snippet, [class*="snippet"], p');
+        seen[a.href] = 1;
+        results.push({
+            link: a.href,
+            title: (tEl ? tEl.textContent : (a.textContent || '')).trim(),
+            snippet: (snEl ? snEl.textContent : '').trim(),
+            source: (srcEl ? srcEl.textContent : '').trim(),
+            date: (ageEl ? ageEl.textContent : '').trim(),
+            media: 'news'
+        });
+    });
+    if (!results.length) {
+        document.querySelectorAll('a[href*="/news/"]').forEach(function(a) {
+            var t = (a.textContent || '').trim();
+            if (!t || seen[a.href]) return;
+            seen[a.href] = 1;
+            results.push({
+                link: a.href, title: t, snippet: '',
+                source: '', date: '', media: 'news'
+            });
+        });
+    }
+    var next = null;
+    var sels = ['a.sb_pagN', 'a[title="下一页"]', 'a[title="Next page"]',
+                'a[aria-label="Next page"]'];
+    for (var i = 0; i < sels.length && !next; i++) {
+        var el = document.querySelector(sels[i]);
+        if (el && el.href && el.href.indexOf('first=') >= 0) next = el.href;
+    }
+    return JSON.stringify({results: results, next: next});
+})()
+"""
+
+_EXTRACT_JS_BY_TYPE = {
+    "web": _EXTRACT_JS,
+    "images": _EXTRACT_JS_IMAGES,
+    "videos": _EXTRACT_JS_VIDEOS,
+    "news": _EXTRACT_JS_NEWS,
+}
+
 # Firecrawl 兼容层:通用页面抓取(/v1|v2/scrape、/crawl、/map、/batch 底层)。
 # 与搜索共用同一 QWebEnginePage,提取页面元数据/HTML/链接/图片。
 _EXTRACT_PAGE_JS = """\
@@ -209,25 +344,64 @@ if (!window.chrome.app) window.chrome.app = {isInstalled: false};
 # 聚合多页结果,直至满足 count / 结果耗尽 / 页数上限。
 # 真浏览器会话(WebEngine 持久化 Cookie)下 first 生效;若上游忽略
 # first 返回重复页,新增数为 0,自动终止并返回已聚合部分(安全降级)。
-_PAGE_SIZE = 10                  # Bing SERP 每页结果数(first 步进)
-_MAX_PAGES_PER_QUERY = 8         # 单次查询最大翻页数(10×8=80)
+_PAGE_SIZE = 10                  # Web SERP 每页结果数(向后兼容)
+_MAX_PAGES_PER_QUERY = 8         # 单次查询最大翻页数(向后兼容)
+_MAX_PAGES_HARD = 24             # 任意类型单次查询硬上限(防失控翻页)
 _PAGE_TURN_DELAY_MS = 500        # 翻页间隔,温和对待上游
+
+# ── 垂直搜索(vertical)配置 ────────────────────────────────────
+# Bing 各垂直域的路径、单页条数与 first 步进基准都不同:
+#   web    /search        first=0,10,20...   (0 基)
+#   images /images/search first=1,36,71...   (1 基,步进约为单页条数)
+#   videos /videos/search first=1,26,51...
+#   news   /news/search   first=1,11,21...
+# 翻页时优先跟随 SERP 自家的下一页链接(带签名参数),跟随不到才用
+# 上面的 first 偏移兜底,因此步进只需"大致正确"即可。
+SEARCH_TYPES = ("web", "images", "videos", "news")
+_TYPE_CONFIG: dict[str, dict] = {
+    "web":    {"path": "/search",        "page_size": 10, "first_base": 0},
+    "images": {"path": "/images/search", "page_size": 35, "first_base": 1},
+    "videos": {"path": "/videos/search", "page_size": 25, "first_base": 1},
+    "news":   {"path": "/news/search",   "page_size": 10, "first_base": 1},
+}
+
+
+def _norm_type(value) -> str:
+    """把客户端传入的 type/vertical/category 归一化到受支持的类型。"""
+    if not isinstance(value, str):
+        return "web"
+    v = value.strip().lower()
+    aliases = {
+        "web": "web", "webpages": "web", "webpagesearch": "web",
+        "general": "web", "text": "web", "": "web",
+        "image": "images", "images": "images", "img": "images",
+        "photo": "images", "photos": "images", "pictures": "images",
+        "video": "videos", "videos": "videos", "movie": "videos",
+        "news": "news", "article": "news", "articles": "news",
+    }
+    return aliases.get(v, "web")
 
 
 class _SearchRequest:
     __slots__ = ("query", "count", "results", "done",
-                 "next_first", "pages", "seen_links")
+                 "next_first", "pages", "seen_links",
+                 "stype", "market", "safe", "first")
 
     kind = "search"
 
-    def __init__(self, query: str, count: int):
+    def __init__(self, query: str, count: int,
+                 stype: str = "web", market: str = "", safe: str = ""):
         self.query = query
         self.count = count
         self.results: list[dict] = []
         self.done = threading.Event()
-        self.next_first = 0      # 下一次导航的 first 偏移(0 基)
+        self.next_first = 0      # 下一次导航的 first 偏移
         self.pages = 0           # 已抓取页数
         self.seen_links: set[str] = set()
+        self.stype = _norm_type(stype)
+        self.market = (market or "").strip()
+        self.safe = (safe or "").strip()
+        self.first = _TYPE_CONFIG[self.stype]["first_base"]
 
 
 # 搜索与页面抓取任务共用同一队列(单一 QWebEnginePage 串行处理,
@@ -423,20 +597,31 @@ class BingEngine(QObject):
         log.info("Searching: '%s'", self._current.query)
         self._navigate()
 
-    def _navigate(self, first: int = 0, url: str = ""):
+    def _navigate(self, first: int | None = None, url: str = ""):
         """导航到搜索页。url 非空时直接跟随(SERP 自家下一页链接),
-        否则用 first 偏移构造首屏/后续页 URL。"""
+        否则按当前垂直域的路径与 first 偏移构造首屏/后续页 URL。"""
         assert self._current is not None
+        req = self._current
+        cfg = _TYPE_CONFIG.get(getattr(req, "stype", "web"), _TYPE_CONFIG["web"])
+        if first is None:
+            first = getattr(req, "first", cfg["first_base"])
         if not url:
-            q = quote_plus(self._current.query)
-            ensearch_param, form_code, mode = _resolve_ensearch()
+            q = quote_plus(req.query)
+            ensearch_param, form_code, _mode = _resolve_ensearch()
             params = [f"q={q}", f"form={form_code}"]
             if ensearch_param:
                 params.append(f"ensearch={ensearch_param}")
+            market = getattr(req, "market", "")
+            if market:
+                params.append(f"mkt={quote_plus(market)}")
+            safe = getattr(req, "safe", "")
+            if safe in ("off", "moderate", "strict"):
+                params.append(f"adlt={safe}")
             if first > 0:
                 params.append(f"first={first}")
-            url = f"{BING_BASE_URL}/search?{'&'.join(params)}"
-        log.info("navigate %s", url)
+            url = f"{BING_BASE_URL}{cfg['path']}?{'&'.join(params)}"
+        req.first = first
+        log.info("navigate [%s] %s", getattr(req, "stype", "web"), url)
         self._begin_load(url, "search")
 
     def _begin_load(self, url: str, kind: str, req=None):
@@ -491,7 +676,9 @@ class BingEngine(QObject):
             self._extract()
 
     def _extract(self):
-        self._page.runJavaScript(_EXTRACT_JS, 0, self._on_results)
+        stype = getattr(self._current, "stype", "web")
+        script = _EXTRACT_JS_BY_TYPE.get(stype, _EXTRACT_JS)
+        self._page.runJavaScript(script, 0, self._on_results)
 
     def _on_results(self, data):
         req = self._current
@@ -519,24 +706,40 @@ class BingEngine(QObject):
         # 自动翻页:已聚合不足 count、本页有新增、未达页数上限。
         # 优先跟随 SERP 自家下一页链接(带 FORM 签名,浏览器自然行为);
         # SERP 明确无下一页链接时,以 Bing 侧信号为准终止。
+        cfg = _TYPE_CONFIG.get(getattr(req, "stype", "web"), _TYPE_CONFIG["web"])
+        need_pages = max(1, math.ceil(req.count / cfg["page_size"]))
+        max_pages = min(_MAX_PAGES_HARD, need_pages + 2)
         if (added > 0
                 and len(req.results) < req.count
-                and req.pages < _MAX_PAGES_PER_QUERY):
+                and req.pages < max_pages):
             if not next_url:
+                # 首屏有时不渲染分页栏;先按 first 偏移兜底试一页,
+                # 若仍无新增会在下一轮 added==0 处自然终止。
+                if req.pages == 1 and req.count > cfg["page_size"]:
+                    nf = req.first + cfg["page_size"]
+                    log.info(
+                        "No next-page link; trying first=%d fallback [%s]",
+                        nf, req.stype,
+                    )
+                    QTimer.singleShot(
+                        _PAGE_TURN_DELAY_MS,
+                        lambda: self._navigate(nf, ""),
+                    )
+                    return
                 log.info(
-                    "No next-page link on SERP; stopping aggregation "
+                    "No next-page link on SERP; stopping [%s] aggregation "
                     "at %d results (requested %d)",
-                    len(req.results), req.count,
+                    req.stype, len(req.results), req.count,
                 )
             else:
                 log.info(
-                    "Aggregating: %d/%d results after page %d, "
+                    "Aggregating [%s]: %d/%d results after page %d, "
                     "following SERP next-page link",
-                    len(req.results), req.count, req.pages,
+                    req.stype, len(req.results), req.count, req.pages,
                 )
                 QTimer.singleShot(
                     _PAGE_TURN_DELAY_MS,
-                    lambda: self._navigate(0, next_url),
+                    lambda: self._navigate(None, next_url),
                 )
                 return
         elif added == 0 and req.pages > 1:
@@ -562,8 +765,8 @@ class BingEngine(QObject):
         req.done.set()
         _, _, mode = _resolve_ensearch()
         log.info(
-            "Query '%s' -> %d results (%s)",
-            req.query, len(results), mode,
+            "Query '%s' [%s] -> %d results (%s)",
+            req.query, getattr(req, "stype", "web"), len(results), mode,
         )
         for i, r in enumerate(results, 1):
             log.info(
@@ -640,22 +843,45 @@ class BingEngine(QObject):
         req.done.set()
 
 
-def scrape_bing(query: str, count: int = 10) -> list[dict]:
+def scrape_bing(query: str, count: int = 10, stype: str = "web",
+                market: str = "", safe: str = "") -> list[dict]:
     """Enqueue a search request and block until results are ready.
 
-    When ``count`` exceeds the single-page limit (~10 results), the
-    engine automatically paginates (first=10, 20, ...) and aggregates
-    deduplicated results across pages until ``count`` is satisfied,
-    results are exhausted, or the page cap is reached.
+    ``stype`` selects the Bing vertical: ``web`` / ``images`` / ``videos`` /
+    ``news``.  When ``count`` exceeds the single-page size of that vertical,
+    the engine automatically paginates (following the SERP's own next-page
+    link, falling back to ``first=`` offsets) and aggregates deduplicated
+    results until ``count`` is satisfied, the SERP is exhausted, or the page
+    cap is reached.
     """
-    req = _SearchRequest(query, count)
+    stype = _norm_type(stype)
+    req = _SearchRequest(query, count, stype=stype, market=market, safe=safe)
     _search_queue.put(req)
-    # 每多翻一页预留 12s(导航 + DOM 探测 + 翻页延时),上限 120s
-    pages_needed = max(1, math.ceil(count / _PAGE_SIZE))
-    timeout = min(30 + 12 * (pages_needed - 1), 120)
+    page_size = _TYPE_CONFIG[stype]["page_size"]
+    pages_needed = max(1, math.ceil(count / page_size))
+    # 每多翻一页预留 12s(导航 + DOM 探测 + 翻页延时),上限 180s
+    timeout = min(30 + 12 * (pages_needed - 1), 180)
     if not req.done.wait(timeout=timeout):
-        log.warning("Search timed out: '%s'", query)
+        log.warning("Search timed out: '%s' [%s]", query, stype)
     return req.results
+
+
+def search_all_types(query: str, count: int = 10,
+                     market: str = "", safe: str = "") -> dict[str, list[dict]]:
+    """依次跑全部垂直域,返回 ``{type: [...results]}``。
+
+    引擎是单页串行的,这里顺序执行以避免并发争用同一 WebEnginePage;
+    单个类型失败不影响其余类型(异常吞掉并记录为空列表)。
+    """
+    out: dict[str, list[dict]] = {}
+    for t in SEARCH_TYPES:
+        try:
+            out[t] = scrape_bing(query, count, stype=t,
+                                 market=market, safe=safe)
+        except Exception:  # noqa: BLE001 - 单类型失败降级为空
+            log.exception("search_all_types failed for %s", t)
+            out[t] = []
+    return out
 
 
 def scrape_page(url: str, wait_for: int = 0,
@@ -675,8 +901,12 @@ def scrape_page(url: str, wait_for: int = 0,
     return req
 
 
-def _format_results_markdown(results: list[dict]) -> str:
-    """Render search results to concise Markdown for MCP text output."""
+def _format_results_markdown(results: list[dict], stype: str = "web") -> str:
+    """Render search results to concise Markdown for MCP text output.
+
+    Handles all verticals: web snippets, image thumbnails, video duration /
+    channel and news source / date.
+    """
     if not results:
         return "No results found."
 
@@ -684,17 +914,51 @@ def _format_results_markdown(results: list[dict]) -> str:
     for idx, item in enumerate(results, 1):
         title = (item.get("title") or "").strip() or "(untitled)"
         link = (item.get("link") or "").strip()
-        snippet = (item.get("snippet") or "").strip()
+        snippet = " ".join((item.get("snippet") or "").split())
+        media = item.get("media") or (
+            "image" if stype == "images"
+            else "video" if stype == "videos"
+            else "news" if stype == "news" else "web"
+        )
 
-        # Normalize whitespace: collapse newlines and multiple spaces into one.
-        snippet = " ".join(snippet.split())
-
-        if link:
-            lines.append(f"{idx}. [{title}]({link})")
+        if media == "image":
+            img = (item.get("image") or item.get("thumbnail") or "").strip()
+            if img:
+                lines.append(f"{idx}. ![{title}]({img})")
+                lines.append(f"   * title: {title}")
+            else:
+                lines.append(f"{idx}. {title}")
+            if link:
+                lines.append(f"   * page: {link}")
+            thumb = (item.get("thumbnail") or "").strip()
+            if thumb and thumb != img:
+                lines.append(f"   * thumbnail: {thumb}")
+        elif media == "video":
+            lines.append(f"{idx}. [{title}]({link})" if link else f"{idx}. {title}")
+            if item.get("duration"):
+                lines.append(f"   * duration: {item['duration']}")
+            if snippet:
+                lines.append(f"   * channel: {snippet}")
+            thumb = (item.get("thumbnail") or "").strip()
+            if thumb:
+                lines.append(f"   * thumbnail: {thumb}")
+        elif media == "news":
+            lines.append(f"{idx}. [{title}]({link})" if link else f"{idx}. {title}")
+            meta = " · ".join(
+                x for x in ((item.get("source") or "").strip(),
+                            (item.get("date") or "").strip()) if x
+            )
+            if meta:
+                lines.append(f"   * {meta}")
+            if snippet:
+                lines.append(f"   * snippet: {snippet}")
         else:
-            lines.append(f"{idx}. {title}")
-        if snippet:
-            lines.append(f"   * snippet: {snippet}")
+            if link:
+                lines.append(f"{idx}. [{title}]({link})")
+            else:
+                lines.append(f"{idx}. {title}")
+            if snippet:
+                lines.append(f"   * snippet: {snippet}")
         lines.append("")
 
     return "\n".join(lines).strip()
@@ -1396,28 +1660,54 @@ class SearchHandler(BaseHTTPRequestHandler):
         qs = parse_qs(query)
         q = (qs.get("q") or qs.get("query") or [""])[0]
         c = _clamp_int(
-            (qs.get("count") or qs.get("limit") or ["5"])[0], 1, 30, 5,
+            (qs.get("count") or qs.get("limit") or ["5"])[0], 1, 100, 5,
         )
         return q.strip(), c
 
     @staticmethod
-    def _to_searxng(results: list[dict], query: str) -> dict:
+    def _qs_request(query: str) -> dict:
+        """Parse a full search request (query/count/type/market/safe)."""
+        qs = parse_qs(query)
+        q = (qs.get("q") or qs.get("query") or [""])[0].strip()
+        c = _clamp_int(
+            (qs.get("count") or qs.get("limit") or ["5"])[0], 1, 100, 5,
+        )
+        t = (qs.get("type") or qs.get("vertical")
+             or qs.get("categories") or ["web"])[0]
+        mkt = (qs.get("mkt") or qs.get("market") or [""])[0]
+        safe = (qs.get("safe_search") or qs.get("adlt") or [""])[0]
+        return {"query": q, "count": c, "type": t,
+                "market": mkt, "safe": safe}
+
+    @staticmethod
+    def _to_searxng(results: list[dict], query: str,
+                    stype: str = "web") -> dict:
         """Map internal results to the SearXNG web JSON schema."""
         n = len(results)
+        category = {
+            "images": "images", "videos": "videos", "news": "news",
+        }.get(stype, "general")
         items: list[dict] = []
         for i, r in enumerate(results):
             url = r.get("link") or r.get("url") or ""
-            items.append({
+            item = {
                 "title": r.get("title") or "",
                 "url": url,
                 "content": r.get("snippet") or "",
                 "engine": "bing",
                 "score": round((n - i) / n, 4) if n else 0.0,
-                "category": "general",
+                "category": category,
                 "position": i + 1,
-                "thumbnail": "",
-                "img_src": "",
-            })
+                "thumbnail": r.get("thumbnail") or "",
+                "img_src": r.get("image") or "",
+            }
+            if r.get("duration"):
+                item["length"] = r["duration"]
+            if r.get("source"):
+                item["author"] = r["source"]
+            if r.get("date"):
+                item["publishedDate"] = r["date"]
+            items.append(item)
         return {
             "query": query,
             "number_of_results": n,
@@ -1430,46 +1720,104 @@ class SearchHandler(BaseHTTPRequestHandler):
         }
 
     @staticmethod
-    def _to_bing_api(results: list[dict], query: str) -> dict:
-        """Map internal results to the Bing Web Search API v7 response shape."""
+    def _to_bing_api(results: list[dict], query: str,
+                     stype: str = "web") -> dict:
+        """Map internal results to the Bing Web/Image/Video/News API v7 shape."""
+        web_search_url = f"{BING_BASE_URL}/search?q={quote_plus(query)}"
+        base = {
+            "queryContext": {"originalQuery": query},
+        }
         values: list[dict] = []
         for i, r in enumerate(results):
             url = r.get("link") or r.get("url") or ""
             values.append({
-                "id": f"https://www.bing.com/search?q={quote_plus(query)}"
-                f"#result{i + 1}",
+                "id": f"{web_search_url}#result{i + 1}",
                 "name": r.get("title") or "",
                 "url": url,
                 "displayUrl": url,
                 "snippet": r.get("snippet") or "",
                 "position": i + 1,
             })
-        return {
-            "_type": "SearchResponse",
-            "queryContext": {"originalQuery": query},
-            "webPages": {
-                "webSearchUrl": (
-                    f"{BING_BASE_URL}/search?q={quote_plus(query)}"
-                ),
-                "totalEstimatedMatches": len(results),
-                "value": values,
-            },
-        }
 
-    def _handle_format(self, fmt: str, query: str, count: int) -> None:
+        if stype == "images":
+            imgs = []
+            for i, r in enumerate(results):
+                imgs.append({
+                    "name": r.get("title") or "",
+                    "webSearchUrl": f"{web_search_url}#image{i + 1}",
+                    "thumbnailUrl": r.get("thumbnail") or "",
+                    "contentUrl": r.get("image") or "",
+                    "hostPageUrl": r.get("link") or "",
+                })
+            base["_type"] = "Images"
+            base["images"] = {
+                "totalEstimatedMatches": len(results),
+                "value": imgs,
+            }
+            return base
+        if stype == "videos":
+            vids = []
+            for i, r in enumerate(results):
+                vids.append({
+                    "name": r.get("title") or "",
+                    "webSearchUrl": f"{web_search_url}#video{i + 1}",
+                    "thumbnailUrl": r.get("thumbnail") or "",
+                    "contentUrl": r.get("link") or "",
+                    "duration": r.get("duration") or "",
+                    "publisher": [{"name": r.get("snippet") or ""}]
+                    if r.get("snippet") else [],
+                })
+            base["_type"] = "Videos"
+            base["videos"] = {
+                "totalEstimatedMatches": len(results),
+                "value": vids,
+            }
+            return base
+        if stype == "news":
+            news = []
+            for i, r in enumerate(results):
+                news.append({
+                    "name": r.get("title") or "",
+                    "url": r.get("link") or "",
+                    "description": r.get("snippet") or "",
+                    "provider": [{"name": r.get("source") or ""}]
+                    if r.get("source") else [],
+                    "datePublished": r.get("date") or "",
+                    "position": i + 1,
+                })
+            base["_type"] = "News"
+            base["news"] = {
+                "totalEstimatedMatches": len(results),
+                "value": news,
+            }
+            return base
+
+        base["_type"] = "SearchResponse"
+        base["webPages"] = {
+            "webSearchUrl": web_search_url,
+            "totalEstimatedMatches": len(results),
+            "value": values,
+        }
+        return base
+
+    def _handle_format(self, fmt: str, query: str, count: int,
+                       stype: str = "web", market: str = "",
+                       safe: str = "") -> None:
         """Run a Bing search and render it in the requested compatible format."""
         query = query.strip()
         if not query:
             self._send_json({"error": "query is required"}, 400)
             return
-        count = _clamp_int(count, 1, 30, 5)
-        results = scrape_bing(query, count)
-        log.info("Format=%s search: '%s' -> %d results",
-                 fmt, query, len(results))
+        count = _clamp_int(count, 1, 100, 5)
+        stype = _norm_type(stype)
+        raw = (stype or "web").lower()
+        results = scrape_bing(query, count, stype, market, safe)
+        log.info("Format=%s [%s] search: '%s' -> %d results",
+                 fmt, raw, query, len(results))
         if fmt == "searxng":
-            self._send_json(self._to_searxng(results, query))
+            self._send_json(self._to_searxng(results, query, stype))
         else:
-            self._send_json(self._to_bing_api(results, query))
+            self._send_json(self._to_bing_api(results, query, stype))
 
     @staticmethod
     def _mcp_tools() -> list[dict]:
@@ -1477,9 +1825,14 @@ class SearchHandler(BaseHTTPRequestHandler):
             {
                 "name": "search_bing",
                 "description": (
-                    "Search the web with Bing and return a structured list of results "
-                    "including title, URL, and snippet. Use the returned URLs to fetch "
-                    "full page content when more detail is needed."
+                    "Search Bing across all verticals — web pages, images, videos "
+                    "and news. Returns structured results (title, URL, snippet; "
+                    "images also carry image/thumbnail URLs, videos carry duration "
+                    "and channel, news carries source and date). When `count` "
+                    "exceeds one SERP page the service automatically follows Bing's "
+                    "own next-page links and aggregates deduplicated results until "
+                    "`count` is met or Bing runs out of results. Use `type: \"all\"` "
+                    "to query every vertical at once."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -1490,9 +1843,34 @@ class SearchHandler(BaseHTTPRequestHandler):
                         },
                         "count": {
                             "type": "integer",
-                            "description": "Max number of results to return (1-30). Defaults to 5.",
+                            "description": (
+                                "Target number of results (1-100). Values above one "
+                                "SERP page trigger automatic pagination. Defaults to 5."
+                            ),
                             "minimum": 1,
-                            "maximum": 30,
+                            "maximum": 100,
+                            "default": 5,
+                        },
+                        "type": {
+                            "type": "string",
+                            "description": (
+                                "Bing vertical: web (default), images, videos, news, "
+                                "or all to query every vertical."
+                            ),
+                            "enum": ["web", "images", "videos", "news", "all"],
+                            "default": "web",
+                        },
+                        "market": {
+                            "type": "string",
+                            "description": (
+                                "Optional Bing market, e.g. zh-CN or en-US. "
+                                "Defaults to the server's cookie/geo-derived market."
+                            ),
+                        },
+                        "safe_search": {
+                            "type": "string",
+                            "description": "Adult content filter level.",
+                            "enum": ["off", "moderate", "strict"],
                         },
                     },
                     "required": ["query"],
@@ -1521,20 +1899,62 @@ class SearchHandler(BaseHTTPRequestHandler):
             raise ValueError("arguments.query is required")
 
         count = arguments.get("count", 5)
-        if not isinstance(count, int):
+        if isinstance(count, str) and count.strip().isdigit():
+            count = int(count.strip())
+        if not isinstance(count, int) or isinstance(count, bool):
             raise ValueError("arguments.count must be an integer")
-        if count < 1 or count > 30:
-            raise ValueError("arguments.count must be in range [1, 30]")
+        if count < 1 or count > 100:
+            raise ValueError("arguments.count must be in range [1, 100]")
 
-        log.info("MCP search_bing: query='%s', count=%d", query, count)
-        results = scrape_bing(query, count)
-        markdown = _format_results_markdown(results)
+        raw_type = arguments.get("type", arguments.get("vertical", "web"))
+        raw_type = str(raw_type or "web").strip().lower()
+        all_mode = raw_type == "all"
+        stype = _norm_type(raw_type)
+
+        market = arguments.get("market", "")
+        market = market.strip() if isinstance(market, str) else ""
+        safe = arguments.get("safe_search", arguments.get("adlt", ""))
+        safe = safe.strip().lower() if isinstance(safe, str) else ""
+        if safe not in ("off", "moderate", "strict"):
+            safe = ""
+
+        if all_mode:
+            log.info("MCP search_bing[all]: query='%s', count=%d",
+                     query, count)
+            groups = search_all_types(query, count, market, safe)
+            sections: list[str] = []
+            for t in SEARCH_TYPES:
+                items = groups.get(t) or []
+                sections.append(
+                    f"## {t} ({len(items)})\n\n"
+                    + _format_results_markdown(items, t)
+                )
+            text = "\n\n".join(sections)
+            total = sum(len(v or []) for v in groups.values())
+            return {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": {
+                    "query": query,
+                    "type": "all",
+                    "count": count,
+                    "total": total,
+                    "groups": groups,
+                },
+                "isError": False,
+            }
+
+        log.info("MCP search_bing[%s]: query='%s', count=%d",
+                 stype, query, count)
+        results = scrape_bing(query, count, stype, market, safe)
+        markdown = _format_results_markdown(results, stype)
 
         return {
             "content": [{"type": "text", "text": markdown}],
             "structuredContent": {
                 "query": query,
+                "type": stype,
                 "count": count,
+                "returned": len(results),
                 "results": results,
             },
             "isError": False,
@@ -1585,7 +2005,7 @@ class SearchHandler(BaseHTTPRequestHandler):
                     "capabilities": {"tools": {}},
                     "serverInfo": {
                         "name": "guiless-bing-search",
-                        "version": "0.2.0",
+                        "version": "0.4.0",
                     },
                 },
             )
@@ -2073,18 +2493,21 @@ class SearchHandler(BaseHTTPRequestHandler):
             return self._fc_crawl_status(
                 int(m.group(1)), m.group(2), query, batch=True,
             )
-        # SearXNG / Bing API 兼容:GET 风格查询
+        # SearXNG / Bing API 兼容:GET 风格查询(支持 type/vertical/categories)
         if path in ("/searxng/search", "/searxng"):
-            q, c = self._qs_query_count(query)
-            return self._handle_format("searxng", q, c)
+            r = self._qs_request(query)
+            return self._handle_format("searxng", r["query"], r["count"],
+                                       r["type"], r["market"], r["safe"])
         if path in ("/bing/search", "/bing"):
-            q, c = self._qs_query_count(query)
-            return self._handle_format("bing", q, c)
+            r = self._qs_request(query)
+            return self._handle_format("bing", r["query"], r["count"],
+                                       r["type"], r["market"], r["safe"])
         # 标准 SearXNG 客户端约定:GET /search?q=...&format=json
         # 返回 SearXNG web JSON(与 /searxng/search 同构),兼容不带路径前缀的接入。
         if path == "/search":
-            q, c = self._qs_query_count(query)
-            return self._handle_format("searxng", q, c)
+            r = self._qs_request(query)
+            return self._handle_format("searxng", r["query"], r["count"],
+                                       r["type"], r["market"], r["safe"])
         self._send_json({"error": "not found"}, 404)
 
     def do_DELETE(self):
@@ -2128,21 +2551,27 @@ class SearchHandler(BaseHTTPRequestHandler):
         if m:
             return self._fc_crawl_cancel(int(m.group(1)), m.group(2))
 
-        # SearXNG / Bing API 兼容:POST 风格查询
+        # SearXNG / Bing API 兼容:POST 风格查询(支持 type/vertical)
         if path in ("/searxng", "/searxng/"):
             body = self._read_json_body()
             if body is None:
                 return
             q = str(body.get("query") or body.get("q") or "").strip()
-            c = _clamp_int(body.get("count", body.get("limit", 5)), 1, 30, 5)
-            return self._handle_format("searxng", q, c)
+            c = _clamp_int(body.get("count", body.get("limit", 5)), 1, 100, 5)
+            t = body.get("type") or body.get("vertical") or "web"
+            mkt = str(body.get("market") or body.get("mkt") or "")
+            sf = str(body.get("safe_search") or "")
+            return self._handle_format("searxng", q, c, t, mkt, sf)
         if path in ("/bing", "/bing/"):
             body = self._read_json_body()
             if body is None:
                 return
             q = str(body.get("query") or body.get("q") or "").strip()
-            c = _clamp_int(body.get("count", body.get("limit", 5)), 1, 30, 5)
-            return self._handle_format("bing", q, c)
+            c = _clamp_int(body.get("count", body.get("limit", 5)), 1, 100, 5)
+            t = body.get("type") or body.get("vertical") or "web"
+            mkt = str(body.get("market") or body.get("mkt") or "")
+            sf = str(body.get("safe_search") or "")
+            return self._handle_format("bing", q, c, t, mkt, sf)
 
         if path != "/search":
             self._send_json({"error": "not found"}, 404)
@@ -2152,17 +2581,31 @@ class SearchHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
-        query = body.get("query", "").strip()
-        count = body.get("count", 5)
+        query = str(body.get("query") or body.get("q") or "").strip()
+        count = body.get("count", body.get("limit", 5))
         if not query:
             self._send_json({"error": "query is required"}, 400)
             return
         if not isinstance(count, int) or count < 1:
             count = 5
-        count = min(count, 30)
-        log.info("Request: query='%s', count=%d", query, count)
-        log.info("Request headers:\n%s", self.headers)
-        results = scrape_bing(query, count)
+        count = min(count, 100)
+        raw_type = str(body.get("type") or body.get("vertical") or "web").lower()
+        stype = _norm_type(raw_type)
+        market = str(body.get("market") or body.get("mkt") or "")
+        safe = str(body.get("safe_search") or "")
+        log.info("Request: query='%s', count=%d, type=%s",
+                 query, count, stype)
+        if raw_type == "all":
+            groups = search_all_types(query, count, market, safe)
+            self._send_json({
+                "query": query,
+                "type": "all",
+                "count": count,
+                "total": sum(len(v or []) for v in groups.values()),
+                "groups": groups,
+            })
+            return
+        results = scrape_bing(query, count, stype, market, safe)
         self._send_json(results)
 
 
@@ -2340,6 +2783,9 @@ def main():
     log.info(
         "  endpoints: /search /health /mcp /searxng /bing "
         "+ Firecrawl-compatible /v1|v2/scrape crawl map search batch/scrape",
+    )
+    log.info(
+        "  verticals: web / images / videos / news / all (auto-pagination)",
     )
 
     try:
