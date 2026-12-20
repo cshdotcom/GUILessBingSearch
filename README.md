@@ -6,7 +6,7 @@ In many server, container, or embedded environments there is no desktop or brows
 
 Because no result links are fed back to Bing, the tool does not leak which results the user actually visited, offering a degree of privacy protection compared to using a regular browser.
 
-**Automatic pagination:** when the requested `count` exceeds the number of results rendered on a single SERP (~10), the engine automatically follows Bing's own next-page links (carrying the native `FORM`/`FPIG` request-signature parameters) and aggregates deduplicated results across pages until `count` is satisfied, results are exhausted, or the page cap (8 pages) is reached. Cross-page deduplication guarantees no repeated links in the response.
+**Automatic pagination:** when the requested `count` exceeds one SERP page of the selected vertical (web ~10, images ~35, videos ~25, news ~10), the engine automatically follows Bing's own next-page links (carrying the native `FORM`/`FPIG` request-signature parameters) and falls back to `first=` offsets when the first SERP renders no pager. Deduplicated results are aggregated across pages until `count` is satisfied, Bing runs out of results, or the per-vertical page cap (pages needed + 2, hard cap 24) is reached. Cross-page deduplication guarantees no repeated links in the response.
 
 **Disclaimer:** This tool is an independent, unofficial project created for educational purposes, personal accessibility, and academic research on headless information retrieval. It acts as a local browser wrapper to facilitate personal workflows and interoperability. It is not intended for bulk scraping, commercial use, or bypassing of any official APIs. Users are encouraged to respect fair use principles and the terms of service of the websites they access.
 
@@ -71,6 +71,26 @@ curl -s -X POST http://localhost:8765/search \
 curl -s -X POST http://localhost:8765/search \
     -H "Content-Type: application/json" \
     -d '{"query": "Linux kernel", "count": 3}' | python -m json.tool
+
+# Images (returns image + thumbnail URLs, host page link)
+curl -s -X POST http://localhost:8765/search \
+    -H "Content-Type: application/json" \
+    -d '{"query": "red panda", "type": "images", "count": 20}' | python -m json.tool
+
+# Videos (duration + channel)
+curl -s -X POST http://localhost:8765/search \
+    -H "Content-Type: application/json" \
+    -d '{"query": "rise of rust", "type": "videos", "count": 15}' | python -m json.tool
+
+# News (source + date)
+curl -s -X POST http://localhost:8765/search \
+    -H "Content-Type: application/json" \
+    -d '{"query": "AI chip", "type": "news", "count": 10}' | python -m json.tool
+
+# All four verticals in one call
+curl -s -X POST http://localhost:8765/search \
+    -H "Content-Type: application/json" \
+    -d '{"query": "AI chip", "type": "all", "count": 5}' | python -m json.tool
 ```
 
 Response format:
@@ -82,7 +102,18 @@ Response format:
 ]
 ```
 
-Note: `count` up to 30 is fully honored — requests larger than one page of results are transparently paginated and aggregated (see **Automatic pagination** above).
+Per-vertical extra fields:
+
+| type | extra fields |
+|---|---|
+| `web` | `snippet` |
+| `images` | `image` (full-size), `thumbnail`, `link` (host page) |
+| `videos` | `thumbnail`, `duration`, `snippet` (channel) |
+| `news` | `source`, `date`, `snippet` |
+
+`type: "all"` returns `{"query", "type", "total", "groups": {web, images, videos, news}}`.
+
+Note: `count` up to 100 is honored — requests larger than one SERP page of the selected vertical are transparently paginated and aggregated (see **Automatic pagination** above).
 
 ## Environment Variables
 
@@ -234,8 +265,15 @@ No extra wrapper process is required.
 MCP uses the same Bearer authentication as `/search`.
 
 Available MCP tool:
-- `search_bing` with input `{ "query": "...", "count": 5 }`
-- Returns rendered Markdown text with search results
+- `search_bing` with input `{ "query": "...", "count": 5, "type": "web" }`
+  - `query` — search string (required)
+  - `count` — 1–100; values above one SERP page trigger automatic pagination
+  - `type` — `web` (default) · `images` · `videos` · `news` · `all`
+  - `market` — optional Bing market, e.g. `zh-CN`, `en-US`
+  - `safe_search` — `off` · `moderate` · `strict`
+- Returns rendered Markdown (image thumbnails embedded, video duration/channel,
+  news source/date) plus `structuredContent` with the raw result objects.
+  `type: "all"` returns every vertical grouped under `groups`.
 
 Claude Code example:
 

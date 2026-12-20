@@ -655,14 +655,25 @@ class BingEngine(QObject):
         self._poll_count = 0
         QTimer.singleShot(200, self._probe)
 
-    # Poll DOM for li.b_algo (every 200 ms, up to 2 s).
-    _PROBE_JS = "document.querySelectorAll('li.b_algo').length"
+    # 各垂直域的"结果已渲染"探测选择器:web 沿用 li.b_algo,其余
+    # 垂直域用各自卡片节点,避免在非 web 域白等满轮询上限。
+    _PROBE_SELECTORS = {
+        "web": "li.b_algo",
+        "images": "a.iusc, img.mimg, div.imgpt img",
+        "videos": "a.mc_vtvc_link, div.dg_u a",
+        "news": "div.news-card, div.newsitem, li.newsitem, a[href*='/news/']",
+    }
     _MAX_POLLS = 10
     _POLL_MS = 200
 
+    def _probe_js(self) -> str:
+        stype = getattr(self._current, "stype", "web")
+        sel = self._PROBE_SELECTORS.get(stype, self._PROBE_SELECTORS["web"])
+        return "document.querySelectorAll(" + json.dumps(sel) + ").length"
+
     def _probe(self):
         self._poll_count += 1
-        self._page.runJavaScript(self._PROBE_JS, 0, self._on_probe)
+        self._page.runJavaScript(self._probe_js(), 0, self._on_probe)
 
     def _on_probe(self, n):
         n = int(n) if n else 0
