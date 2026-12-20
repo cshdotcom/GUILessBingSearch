@@ -251,7 +251,7 @@ _EXTRACT_JS_NEWS = r"""\
     var results = [], seen = {};
     var cards = document.querySelectorAll(
         'div.news-card, div.newsitem, li.newsitem, div.news-card-content, '
-        + 'div.card_body, li.item, div.item'
+        + 'a.news-card, div.card_body'
     );
     cards.forEach(function(c) {
         var a = c.querySelector('a.title, a[class*="title"], h2 a, h3 a, a[href]');
@@ -699,7 +699,7 @@ class BingEngine(QObject):
         "web": "li.b_algo",
         "images": "a.iusc, img.mimg, div.imgpt img",
         "videos": "div.mc_vtvc, a.mc_vtvc_link",
-        "news": "div.news-card, div.newsitem, li.newsitem, div.card_body, div.item",
+        "news": "div.news-card, div.newsitem, li.newsitem, a.news-card",
     }
     # 垂直域网格异步加载慢,轮询上限比 web 宽松(每轮 200ms)。
     _MAX_POLLS_WEB = 10
