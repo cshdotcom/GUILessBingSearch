@@ -113,7 +113,7 @@ Per-vertical extra fields:
 
 `type: "all"` returns `{"query", "type", "total", "groups": {web, images, videos, news}}`.
 
-Note: `count` up to 100 is honored — requests larger than one SERP page of the selected vertical are transparently paginated and aggregated (see **Automatic pagination** above).
+Note: `count` up to 100 is honored — requests larger than one SERP page of the selected vertical are transparently paginated and aggregated (see **Automatic pagination** above). `images` / `videos` / `news` force the international Bing layout (`ensearch=1`), because the cn.bing verticals do not render their grids for Chinese queries. If the egress network is restricted (news SERP redirected to a home page or left as an empty skeleton), the `news` vertical may return an empty list; the selectors are in place for when the network allows it.
 
 ## Environment Variables
 
